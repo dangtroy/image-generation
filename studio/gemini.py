@@ -26,9 +26,67 @@ TEE_BRIEF = (
 TEE_COLORS = {"dark": "black (#000000)", "light": "white (#FFFFFF)"}
 
 
-def with_tee_brief(prompt: str, tee) -> str:
-    """The tee color doubles as the background, so removing it lets the shirt show through."""
-    return TEE_BRIEF.format(color=TEE_COLORS[tee]) + prompt if tee else prompt
+CHANGE_BRIEF = (
+    "Edit the first image. Make the change below and keep everything else the same: "
+    "composition, drawing style, colors, lettering and background.\n\nChange: "
+)
+SIMILAR_BRIEF = (
+    "The first image is a design I like. Create a new design that belongs in the same collection: "
+    "the same drawing technique, line quality, palette, texture and mood, but a clearly different "
+    "composition and idea. Do not copy it."
+)
+READER_MODELS = ("gemini-3.8-flash", "gemini-flash-latest")
+READER_BRIEF = (
+    "These images show the graphic style a designer wants. Write a style guide that an image model can follow "
+    "to make NEW artwork in the same style. Describe only what the images share: drawing or print technique, "
+    "line quality, level of detail, color palette, texture and wear, composition and use of space, lettering, "
+    "era and mood. Be concrete and visual. Do not describe the subject of any one image, and do not name artists, "
+    "brands or logos. End with one line starting with 'Avoid:' listing what would break the style. "
+    "Plain text, under 150 words, no headings or bullet symbols."
+)
+
+
+def compose(prompt: str, tee=None, mode=None, guide: str = "", content_count: int = 0, style_count: int = 0) -> str:
+    """Build the full instruction. The short prompt the person typed is what gets stored and shown."""
+    parts = []
+    if style_count:
+        first = content_count + 1
+        which = "image %d" % first if style_count == 1 else "images %d to %d" % (first, content_count + style_count)
+        parts.append(
+            "Use %s as style references only. Match their drawing technique, line quality, palette, texture and "
+            "composition. Do not copy their subjects, wording or logos." % which)
+    if guide:
+        parts.append("Style guide: " + guide)
+    if mode == "change":
+        if tee:
+            parts.append("This is an isolated T-shirt graphic. Keep the background one flat, solid %s." % TEE_COLORS[tee])
+        parts.append(CHANGE_BRIEF + prompt)
+        return "\n\n".join(parts)
+    if mode == "similar":
+        parts.append(SIMILAR_BRIEF)
+    # The tee color doubles as the background, so removing it lets the shirt show through.
+    parts.append(TEE_BRIEF.format(color=TEE_COLORS[tee]) + prompt if tee else
+                 "Direction: " + prompt if mode == "similar" and prompt else prompt)
+    return "\n\n".join(p for p in parts if p)
+
+
+def describe_style(key: str, references) -> str:
+    """Have a text model look at the board and write down what the images have in common."""
+    contents = [types.Part.from_bytes(data=data, mime_type=mime) for data, mime in references]
+    contents.append(types.Part.from_text(text=READER_BRIEF))
+    client = _client(key)
+    for position, model in enumerate(READER_MODELS):
+        try:
+            response = client.models.generate_content(model=model, contents=contents)
+        except Exception as exc:  # noqa: BLE001
+            problem = explain(exc)
+            if problem.kind == "model" and position + 1 < len(READER_MODELS):
+                continue
+            raise problem from exc
+        text = (response.text or "").strip()
+        if text:
+            return text
+        raise StudioError("empty", "Google couldn't describe these images. Write the style guide yourself, or try different images.")
 
 
 class StudioError(Exception):

@@ -16,10 +16,12 @@ main() {
   curl -fsSL "$source" | tar -xz -C "$TMP" --strip-components=1
   [ -f "$TMP/studio/app.py" ] || { echo "The download was incomplete. Try again."; exit 1; }
 
+  # Quit a running copy so the new version is the one that opens.
+  pkill -f -- "-W ignore -m studio" 2>/dev/null || true
   rm -rf "$target/studio"
   cp -R "$TMP/studio" "$target/studio"
-  cp "$TMP/REMIGE Studio.command" "$target/"
-  chmod +x "$target/REMIGE Studio.command"
+  chmod +x "$TMP/REMIGE Studio.command"
+  mv -f "$TMP/REMIGE Studio.command" "$target/"
   # Keep the key and artwork out of git.
   touch "$target/.gitignore"
   [ -z "$(tail -c1 "$target/.gitignore")" ] || echo >> "$target/.gitignore"

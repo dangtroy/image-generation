@@ -94,6 +94,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"candidates": [{"finishReason": "IMAGE_SAFETY"}]})
         if "textonly" in prompt:
             return self.reply(200, {"candidates": [{"content": {"parts": [{"text": "Which bird?"}]}, "finishReason": "STOP"}]})
+        if "image" not in self.path.split("/models/")[1]:
+            return self.reply(200, {"candidates": [{"content": {"parts": [{"text": "Bold single-weight linework, two ink colors, cracked screen print texture, centered crest layouts with generous empty space. Avoid: gradients, 3D shading, photorealism."}]}, "finishReason": "STOP"}]})
         cfg = body["generationConfig"]["imageConfig"]
         draft = {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"draft").decode()}, "thought": True}
         data = base64.b64encode(artwork(cfg.get("aspectRatio"), cfg.get("imageSize"), prompt)).decode()

@@ -14,9 +14,15 @@ It only adds `studio/` and `REMIGE Studio.command` (plus any missing `.gitignore
 
 After that, double-click **REMIGE Studio.command** to start. Close its window to quit.
 
+## Getting the look you want
+
+- **Style:** a board of up to 20 images you like. The studio studies them, writes a style guide you can edit, and sends both with every new image while the style is on. Your best results can be added to it from the image viewer.
+- **Import:** drop images from anywhere onto the gallery to browse and iterate on them.
+- **Make changes / More like this:** open any image to change one thing, or to get fresh designs in the same look. Every version stays in the strip under the image.
+
 ## Print-ready tees
 
-Set **Artwork for** to Dark tee or Light tee. That switches to Nano Banana Pro, 4:5 and 4K, and asks for isolated artwork on a flat background. Then open the image and choose **Export for print** for a transparent, 300 DPI PNG at real print size.
+Set **Artwork for** to Dark tee or Light tee. That switches to Nano Banana Pro, 4:5 and 4K, and asks for isolated artwork on a flat background. Then open the image and choose **Print file** for a transparent, 300 DPI PNG at real print size.
 
 ## Where things live
 

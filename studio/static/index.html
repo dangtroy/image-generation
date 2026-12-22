@@ -23,6 +23,8 @@
   <div class="nav-projects">
     <h2>Projects</h2>
     <div id="nav-projects"></div>
+    <h2>Styles</h2>
+    <div id="nav-styles"></div>
   </div>
   <button class="nav-item" id="open-settings"></button>
 </nav>
@@ -46,6 +48,7 @@
       <div class="drop-hint">Drop to add as reference</div>
     </div>
 
+    <div class="field"><label for="style">Style</label><select id="style"></select></div>
     <fieldset><legend>Artwork for</legend><div class="choices segments" id="tees"></div><p class="hint" id="tee-hint" hidden>Isolated artwork at 4K, ready to export as a transparent 300 DPI print file.</p></fieldset>
     <fieldset><legend>Model</legend><div class="choices models" id="models"></div></fieldset>
     <fieldset><legend>Aspect ratio</legend><div class="choices ratios" id="ratios"></div></fieldset>
@@ -60,6 +63,8 @@
 </form>
 
 <main class="gallery" id="gallery" tabindex="-1">
+  <input type="file" id="import-file" accept="image/*" multiple hidden>
+  <div class="import-hint">Drop to import into your library</div>
   <header class="gallery-head">
     <h1 id="view-title">Recent generations</h1>
     <div class="view-actions" id="view-actions"></div>
@@ -70,7 +75,7 @@
 </main>
 
 <dialog class="viewer" id="viewer" aria-label="Image viewer">
-  <div class="stage" id="stage"></div>
+  <div class="viewing"><div class="stage" id="stage"></div><div class="strip" id="strip" aria-label="Versions"></div></div>
   <aside class="details" id="details"></aside>
 </dialog>
 <dialog class="sheet" id="sheet"></dialog>

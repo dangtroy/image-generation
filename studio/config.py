@@ -17,6 +17,7 @@ STATIC = Path(__file__).resolve().parent / "static"
 COMMON_RATIOS = ["1:1", "4:5", "3:4", "2:3", "9:16", "5:4", "4:3", "3:2", "16:9", "21:9"]
 MAX_REFERENCES = 14
 MAX_VARIATIONS = 8
+MAX_STYLE_IMAGES = 20
 
 # Prices are Google's listed USD rate per output image, checked December 2026.
 MODELS = [
@@ -24,6 +25,7 @@ MODELS = [
         "id": "gemini-3.1-flash-image",
         "name": "Nano Banana 2",
         "hint": "Faster and cheaper. Good for exploring.",
+        "style_refs": 6,
         "ratios": COMMON_RATIOS + ["1:4", "4:1", "1:8", "8:1"],
         "sizes": {"512": 0.045, "1K": 0.067, "2K": 0.101, "4K": 0.151},
     },
@@ -31,6 +33,7 @@ MODELS = [
         "id": "gemini-3-pro-image",
         "name": "Nano Banana Pro",
         "hint": "Best detail and lettering. Good for finals.",
+        "style_refs": 3,  # Google's limit for style references on this model
         "ratios": COMMON_RATIOS,
         "sizes": {"1K": 0.134, "2K": 0.134, "4K": 0.24},
     },

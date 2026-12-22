@@ -239,6 +239,80 @@ def test_uneven_background_is_refused_but_can_be_kept():
 
 def test_older_library_is_upgraded():
     with db.connect() as conn:
-        conn.execute("ALTER TABLE generations DROP COLUMN tee")
+        for name in db.ADDED_COLUMNS:
+            conn.execute("ALTER TABLE generations DROP COLUMN " + name)
+        conn.execute("DROP TABLE styles")
     db.init()
     assert generate(tee="light")[0]["tee"] == "light"
+
+
+def sent_parts(at=0):
+    return fake_gemini.requests[at]["body"]["contents"][0]["parts"]
+
+
+def make_style(n):
+    refs = [upload(png((20 + i, 20))).json()[0]["id"] for i in range(n)]
+    return client.post("/api/styles", json={"name": "Crests", "guide": "Bold linework.", "refs": refs}).json()["id"]
+
+
+@pytest.mark.parametrize("model,limit", [("gemini-3.1-flash-image", 6), ("gemini-3-pro-image", 3)])
+def test_style_board_steers_generation(model, limit):
+    style = make_style(8)
+    content = upload(png((90, 90))).json()[0]["id"]
+    assert generate(model=model, style_id=style, refs=[content])[0]["status"] == "done"
+    parts = sent_parts()
+    assert len(parts) == 1 + limit + 1
+    text = parts[-1]["text"]
+    assert "images 2 to %d as style references" % (limit + 1) in text
+    assert "Bold linework." in text and text.endswith("feather crest")
+
+
+def test_style_never_exceeds_reference_limit():
+    refs = [upload(png((50 + i, 20))).json()[0]["id"] for i in range(14)]
+    generate(style_id=make_style(3), refs=refs)
+    assert len(sent_parts()) == 15 and "style references" not in sent_parts()[-1]["text"]
+
+
+def test_style_is_described_edited_and_deleted():
+    style = make_style(2)
+    saved = next(x for x in client.get("/api/state").json()["styles"] if x["id"] == style)
+    ids = [r["id"] for r in saved["refs"]]
+    guide = client.post("/api/styles/describe", json={"refs": ids}).json()["guide"]
+    assert guide.startswith("Bold single-weight") and "gemini-3.8-flash" in fake_gemini.requests[-1]["path"]
+    client.put("/api/styles/%d" % style, json={"name": "New", "guide": guide, "refs": ids[:1]})
+    image = generate(style_id=style)[0]
+    client.delete("/api/styles/%d" % style)
+    again = finish(client.post("/api/images/%d/regenerate" % image["id"]).json())[0]
+    assert again["status"] == "done"
+    assert client.post("/api/styles", json={"name": "Empty"}).status_code == 400
+
+
+def test_import_then_iterate_keeps_the_family_together():
+    data = png((300, 200))
+    reply = client.post("/api/import", files=[("files", ("My sketch.png", data, "image/png"))])
+    imported = reply.json()[0]
+    assert imported["status"] == "done" and imported["imported"] and imported["prompt"] == "My sketch"
+    path = "/api/images/%d" % imported["id"]
+    assert client.get(path + "/download").content == data
+    assert client.post(path + "/regenerate").status_code == 400
+
+    options = {"model": "gemini-3.1-flash-image", "size": "1K"}
+    first = finish(client.post(path + "/iterate", json={"mode": "change", "prompt": "make it green", "count": 2, **options}).json())
+    assert len(sent_parts()) == 2 and sent_parts()[-1]["text"].endswith("Change: make it green")
+    second = finish(client.post("/api/images/%d/iterate" % first[0]["id"], json={"mode": "similar", "count": 1, **options}).json())[0]
+    assert second["status"] == "done" and "same collection" in sent_parts(2)[-1]["text"]
+    expected = [imported["id"], *sorted(i["id"] for i in first), second["id"]]
+    for member in (imported["id"], second["id"]):
+        assert [i["id"] for i in client.get("/api/images/%d/family" % member).json()] == expected
+    assert client.post(path + "/iterate", json={"mode": "change", "prompt": " ", "count": 1, **options}).status_code == 400
+
+
+def test_iterating_keeps_shape_and_tee_background():
+    image = generate(aspect="1:4", tee="light")[0]
+    path = "/api/images/%d/iterate" % image["id"]
+    body = {"mode": "change", "prompt": "bolder", "count": 1, "size": "1K"}
+    finish(client.post(path, json={**body, "model": "gemini-3.1-flash-image"}).json())
+    assert fake_gemini.requests[1]["body"]["generationConfig"]["imageConfig"]["aspectRatio"] == "1:4"
+    assert "pure white" not in sent_parts(1)[-1]["text"] and "solid white (#FFFFFF)" in sent_parts(1)[-1]["text"]
+    changed = finish(client.post(path, json={**body, "model": "gemini-3-pro-image"}).json())[0]
+    assert changed["aspect"] == "auto" and changed["tee"] == "light"

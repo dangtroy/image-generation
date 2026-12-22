@@ -23,8 +23,16 @@ CREATE TABLE IF NOT EXISTS images (
   status TEXT NOT NULL DEFAULT 'pending', error TEXT, error_kind TEXT,
   file TEXT, mime TEXT, width INTEGER, height INTEGER,
   saved INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS styles (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, guide TEXT NOT NULL DEFAULT '',
+  refs TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS images_project ON images(project_id);
 """
+
+
+# Added after the first release, so existing libraries are upgraded on launch.
+# parent_id/root_id are image ids: what a version was made from, and the first image in its line.
+ADDED_COLUMNS = {"tee": "TEXT", "style_id": "INTEGER", "mode": "TEXT", "parent_id": "INTEGER", "root_id": "INTEGER"}
 
 
 def now() -> str:
@@ -49,8 +57,9 @@ def init() -> None:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
         columns = [row["name"] for row in conn.execute("PRAGMA table_info(generations)")]
-        if "tee" not in columns:
-            conn.execute("ALTER TABLE generations ADD COLUMN tee TEXT")
+        for name, kind in ADDED_COLUMNS.items():
+            if name not in columns:
+                conn.execute("ALTER TABLE generations ADD COLUMN %s %s" % (name, kind))
         conn.execute(
             "UPDATE images SET status='failed', error_kind='interrupted', "
             "error='The studio was closed before this finished.' WHERE status='pending'"

@@ -5,12 +5,13 @@ import hashlib
 import io
 import json
 import logging
+import random
 import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Literal, Optional
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
@@ -61,6 +62,26 @@ class GenerateIn(BaseModel):
     refs: List[str] = Field(default_factory=list, max_length=config.MAX_REFERENCES)
     project_id: Optional[int] = None
     tee: Optional[Literal["dark", "light"]] = None
+    style_id: Optional[int] = None
+
+
+class IterateIn(BaseModel):
+    mode: Literal["change", "similar"]
+    prompt: str = Field(default="", max_length=20000)
+    model: str
+    size: str
+    count: int = Field(ge=1, le=config.MAX_VARIATIONS)
+    style_id: Optional[int] = None
+
+
+class StyleIn(BaseModel):
+    name: str = Field(max_length=80)
+    guide: str = Field(default="", max_length=6000)
+    refs: List[str] = Field(default_factory=list, max_length=config.MAX_STYLE_IMAGES)
+
+
+class DescribeIn(BaseModel):
+    refs: List[str] = Field(min_length=1, max_length=config.MAX_STYLE_IMAGES)
 
 
 class ImagePatch(BaseModel):
@@ -83,8 +104,10 @@ class KeyIn(BaseModel):
     key: str = Field(max_length=500)
 
 
+IMPORTED = "import"  # stored as the model of images brought in from elsewhere
 IMAGE_SQL = (
-    "SELECT i.*, g.prompt, g.model, g.aspect, g.size, g.refs, g.tee FROM images i "
+    "SELECT i.*, g.prompt, g.model, g.aspect, g.size, g.refs, g.tee, "
+    "g.style_id, g.mode, g.parent_id, g.root_id FROM images i "
     "JOIN generations g ON g.id = i.generation_id "
 )
 
@@ -108,6 +131,7 @@ def images_out(conn, rows) -> list:
             "project_id": row["project_id"], "saved": bool(row["saved"]), "created_at": row["created_at"],
             "width": row["width"], "height": row["height"], "prompt": row["prompt"], "model": row["model"],
             "aspect": row["aspect"], "size": row["size"], "tee": row["tee"],
+            "style_id": row["style_id"], "mode": row["mode"], "imported": row["model"] == IMPORTED,
             "refs": [known[r] for r in json.loads(row["refs"]) if r in known],
             "url": "/files/images/" + row["file"] if done else None,
             "thumb": "/files/thumbs/%d.webp" % row["id"] if done else None,
@@ -125,6 +149,17 @@ def get_image(conn, image_id: int, deleted: int = 0):
 def check_project(conn, project_id: Optional[int]) -> None:
     if project_id and not conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
         raise HTTPException(404, "That project no longer exists.")
+
+
+def get_refs(conn, ids) -> list:
+    rows = [conn.execute("SELECT * FROM refs WHERE id=?", (i,)).fetchone() for i in ids]
+    if not all(rows):
+        raise HTTPException(400, "A reference image is missing. Add it again.")
+    return rows
+
+
+def get_style(conn, style_id: Optional[int]):
+    return conn.execute("SELECT * FROM styles WHERE id=?", (style_id,)).fetchone() if style_id else None
 
 
 def check_options(model: str, aspect: str, size: str) -> None:
@@ -161,11 +196,8 @@ def load_reference(row) -> tuple:
     return out.getvalue(), "image/jpeg"
 
 
-def store_reference(conn, data: bytes, name: str) -> dict:
-    ref_id = hashlib.sha256(data).hexdigest()[:20]
-    row = conn.execute("SELECT * FROM refs WHERE id=?", (ref_id,)).fetchone()
-    if row:
-        return ref_out(row)
+def read_upload(data: bytes, name: str) -> tuple:
+    """Open an uploaded image. Formats Google can't take are converted to PNG."""
     try:
         image = Image.open(io.BytesIO(data))
         image.load()
@@ -176,6 +208,24 @@ def store_reference(conn, data: bytes, name: str) -> dict:
         out = io.BytesIO()
         image.convert("RGBA").save(out, "PNG")
         data, mime = out.getvalue(), "image/png"
+    return image, data, mime
+
+
+def read_files(files: List[UploadFile]):
+    for upload in files:
+        data = upload.file.read(MAX_UPLOAD + 1)
+        name = upload.filename or "Pasted image"
+        if len(data) > MAX_UPLOAD:
+            raise HTTPException(413, "“%s” is over 40 MB. Use a smaller file." % name)
+        yield data, name
+
+
+def store_reference(conn, data: bytes, name: str) -> dict:
+    ref_id = hashlib.sha256(data).hexdigest()[:20]
+    row = conn.execute("SELECT * FROM refs WHERE id=?", (ref_id,)).fetchone()
+    if row:
+        return ref_out(row)
+    image, data, mime = read_upload(data, name)
     filename = "%s.original.%s" % (ref_id, EXTENSIONS[mime])
     (config.REFS / filename).write_bytes(data)
     make_thumb(image, config.REFS / (ref_id + ".webp"))
@@ -194,12 +244,21 @@ def run_job(image_id: int) -> None:
             row = conn.execute(IMAGE_SQL + "WHERE i.id=?", (image_id,)).fetchone()
             if not row or row["deleted"]:
                 return
-            refs = [conn.execute("SELECT * FROM refs WHERE id=?", (r,)).fetchone() for r in json.loads(row["refs"])]
+            ref_ids = json.loads(row["refs"])
+            refs = get_refs(conn, ref_ids)
+            style = get_style(conn, row["style_id"])
+            looks = [i for i in json.loads(style["refs"]) if i not in ref_ids] if style else []
+            room = min(config.MODELS_BY_ID[row["model"]]["style_refs"], config.MAX_REFERENCES - len(refs))
+            # A different handful from the board each time, so variations don't all lean on the same few.
+            looks = get_refs(conn, random.sample(looks, min(len(looks), room)))
+        prompt = gemini.compose(
+            row["prompt"], row["tee"], row["mode"], style["guide"] if style else "", len(refs), len(looks))
         key, _ = config.find_key()
         if not key:
             raise gemini.StudioError("key", "No API key found. Add one in Settings.")
         data, mime = gemini.generate_image(
-            key, row["model"], gemini.with_tee_brief(row["prompt"], row["tee"]), row["aspect"], row["size"], [load_reference(r) for r in refs]
+            key, row["model"], prompt, row["aspect"], row["size"],
+            [load_reference(r) for r in refs + looks],
         )
         # Keep Google's bytes exactly as delivered, even if a preview can't be made.
         filename = "remige-%05d.%s" % (image_id, EXTENSIONS.get(mime, "png"))
@@ -221,24 +280,22 @@ def run_job(image_id: int) -> None:
             )
 
 
-def start(prompt, model, aspect, size, refs, project_id, count, tee) -> list:
+def insert(conn, table: str, **values) -> int:
+    sql = "INSERT INTO %s (%s) VALUES (%s)" % (table, ", ".join(values), ", ".join("?" * len(values)))
+    return conn.execute(sql, list(values.values())).lastrowid
+
+
+def start(refs: list, project_id: Optional[int], count: int, **details) -> list:
+    """Queue `count` images. `details` are generation columns: prompt, model, aspect, size and so on."""
     if not config.find_key()[0]:
         raise HTTPException(409, "Add your Google API key in Settings first.")
     with db.connect() as conn:
         check_project(conn, project_id)
-        for ref in refs:
-            if not conn.execute("SELECT 1 FROM refs WHERE id=?", (ref,)).fetchone():
-                raise HTTPException(400, "A reference image is missing. Add it again.")
+        get_refs(conn, refs)
         stamp = db.now()
-        generation = conn.execute(
-            "INSERT INTO generations (prompt, model, aspect, size, refs, tee, created_at) VALUES (?,?,?,?,?,?,?)",
-            (prompt, model, aspect, size, json.dumps(refs), tee, stamp),
-        ).lastrowid
+        generation = insert(conn, "generations", refs=json.dumps(refs), created_at=stamp, **details)
         ids = [
-            conn.execute(
-                "INSERT INTO images (generation_id, project_id, created_at) VALUES (?,?,?)",
-                (generation, project_id, stamp),
-            ).lastrowid
+            insert(conn, "images", generation_id=generation, project_id=project_id, created_at=stamp)
             for _ in range(count)
         ]
         rows = conn.execute(IMAGE_SQL + "WHERE i.generation_id=? ORDER BY i.id DESC", (generation,)).fetchall()
@@ -254,14 +311,78 @@ def create_generation(body: GenerateIn):
     if not prompt:
         raise HTTPException(400, "Write a prompt first.")
     check_options(body.model, body.aspect, body.size)
-    return start(prompt, body.model, body.aspect, body.size, list(dict.fromkeys(body.refs)), body.project_id, body.count, body.tee)
+    return start(
+        list(dict.fromkeys(body.refs)), body.project_id, body.count, prompt=prompt, model=body.model,
+        aspect=body.aspect, size=body.size, tee=body.tee, style_id=body.style_id)
 
 
 @app.post("/api/images/{image_id}/regenerate")
 def regenerate(image_id: int):
     with db.connect() as conn:
         row = get_image(conn, image_id)
-    return start(row["prompt"], row["model"], row["aspect"], row["size"], json.loads(row["refs"]), row["project_id"], 1, row["tee"])
+    if row["model"] == IMPORTED:
+        raise HTTPException(400, "Imported images can't be regenerated. Use “More like this”.")
+    same = ("prompt", "model", "aspect", "size", "tee", "style_id", "mode", "parent_id", "root_id")
+    return start(json.loads(row["refs"]), row["project_id"], 1, **{name: row[name] for name in same})
+
+
+@app.post("/api/images/{image_id}/iterate")
+def iterate(image_id: int, body: IterateIn):
+    """Make new versions of an image: a specific change, or fresh designs in the same look."""
+    prompt = body.prompt.strip()
+    if body.mode == "change" and not prompt:
+        raise HTTPException(400, "Say what to change first.")
+    with db.connect() as conn:
+        row = get_image(conn, image_id)
+        if row["status"] != "done":
+            raise HTTPException(400, "That image isn't finished yet.")
+        imported = row["model"] == IMPORTED
+        # Keep the shape of what's being changed, unless the chosen model can't make it.
+        aspect = row["aspect"]
+        if aspect not in config.MODELS_BY_ID.get(body.model, {"ratios": []})["ratios"]:
+            aspect = "auto"
+        check_options(body.model, aspect, body.size)
+        source = store_reference(conn, (config.IMAGES / row["file"]).read_bytes(), row["file"])
+        if body.mode == "similar" and not prompt and not imported and row["mode"] != "change":
+            prompt = row["prompt"]
+    return start(
+        [source["id"]], row["project_id"], body.count, prompt=prompt, model=body.model, aspect=aspect,
+        size=body.size, tee=row["tee"], style_id=body.style_id, mode=body.mode,
+        parent_id=image_id, root_id=row["root_id"] or image_id)
+
+
+@app.get("/api/images/{image_id}/family")
+def family(image_id: int):
+    """Every version that grew out of the same first image, oldest first."""
+    with db.connect() as conn:
+        root = get_image(conn, image_id)["root_id"] or image_id
+        rows = conn.execute(
+            IMAGE_SQL + "WHERE i.deleted=0 AND (i.id=? OR g.root_id=?) ORDER BY i.id", (root, root)).fetchall()
+        return images_out(conn, rows)
+
+
+@app.post("/api/import")
+def import_images(files: List[UploadFile] = File(...), project_id: Optional[int] = Form(None)):
+    """Bring in artwork made elsewhere, so it can be browsed and iterated on like the rest."""
+    ids = []
+    with db.connect() as conn:
+        check_project(conn, project_id)
+        for data, name in read_files(files):
+            image, data, mime = read_upload(data, name)
+            stamp = db.now()
+            generation = insert(
+                conn, "generations", prompt=name.rsplit(".", 1)[0][:200], model=IMPORTED, aspect="auto", size="",
+                refs="[]", created_at=stamp)
+            image_id = insert(conn, "images", generation_id=generation, project_id=project_id, created_at=stamp)
+            filename = "remige-%05d.%s" % (image_id, EXTENSIONS[mime])
+            (config.IMAGES / filename).write_bytes(data)
+            make_thumb(image, config.THUMBS / ("%d.webp" % image_id))
+            width, height = ImageOps.exif_transpose(image).size
+            conn.execute(
+                "UPDATE images SET status='done', file=?, mime=?, width=?, height=? WHERE id=?",
+                (filename, mime, width, height, image_id))
+            ids.append(image_id)
+        return images_out(conn, [get_image(conn, i) for i in reversed(ids)])
 
 
 # ---------- images ----------
@@ -367,15 +488,66 @@ def print_file(image_id: int, size: Literal["front", "oversized", "chest"] = "fr
 def upload_refs(files: List[UploadFile] = File(...)):
     if len(files) > config.MAX_REFERENCES:
         raise HTTPException(400, "You can use up to %d reference images." % config.MAX_REFERENCES)
-    result = []
     with db.connect() as conn:
-        for upload in files:
-            data = upload.file.read(MAX_UPLOAD + 1)
-            name = upload.filename or "Pasted image"
-            if len(data) > MAX_UPLOAD:
-                raise HTTPException(413, "“%s” is over 40 MB. Use a smaller file." % name)
-            result.append(store_reference(conn, data, name))
-    return result
+        return [store_reference(conn, data, name) for data, name in read_files(files)]
+
+
+# ---------- styles ----------
+
+def style_values(conn, body: StyleIn) -> tuple:
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "Give the style a name.")
+    refs = list(dict.fromkeys(body.refs))
+    get_refs(conn, refs)
+    if not refs and not body.guide.strip():
+        raise HTTPException(400, "Add some images you like, or describe the style.")
+    return name, body.guide.strip(), json.dumps(refs)
+
+
+def styles_out(conn) -> list:
+    return [
+        {"id": r["id"], "name": r["name"], "guide": r["guide"], "refs": [ref_out(x) for x in get_refs(conn, json.loads(r["refs"]))]}
+        for r in conn.execute("SELECT * FROM styles ORDER BY id DESC").fetchall()
+    ]
+
+
+@app.post("/api/styles")
+def create_style(body: StyleIn):
+    with db.connect() as conn:
+        name, guide, refs = style_values(conn, body)
+        return {"id": insert(conn, "styles", name=name, guide=guide, refs=refs, created_at=db.now())}
+
+
+@app.put("/api/styles/{style_id}")
+def update_style(style_id: int, body: StyleIn):
+    with db.connect() as conn:
+        if not get_style(conn, style_id):
+            raise HTTPException(404, "That style no longer exists.")
+        conn.execute("UPDATE styles SET name=?, guide=?, refs=? WHERE id=?", (*style_values(conn, body), style_id))
+    return {"id": style_id}
+
+
+@app.delete("/api/styles/{style_id}")
+def delete_style(style_id: int):
+    with db.connect() as conn:
+        conn.execute("DELETE FROM styles WHERE id=?", (style_id,))
+    return {"ok": True}
+
+
+@app.post("/api/styles/describe")
+def describe_style(body: DescribeIn):
+    key, _ = config.find_key()
+    if not key:
+        raise HTTPException(409, "Add your Google API key in Settings first.")
+    with db.connect() as conn:
+        rows = get_refs(conn, body.refs)
+    # The previews are plenty for reading a style, and keep the request small.
+    images = [((config.REFS / (r["id"] + ".webp")).read_bytes(), "image/webp") for r in rows]
+    try:
+        return {"guide": gemini.describe_style(key, images)}
+    except gemini.StudioError as exc:
+        raise HTTPException(502, exc.message)
 
 
 # ---------- projects ----------
@@ -421,11 +593,13 @@ def state():
             "SELECT p.id, p.name, COUNT(i.id) AS count FROM projects p "
             "LEFT JOIN images i ON i.project_id=p.id AND i.deleted=0 AND i.status='done' "
             "GROUP BY p.id ORDER BY p.id DESC")]
+        styles = styles_out(conn)
         saved = conn.execute("SELECT COUNT(*) FROM images WHERE saved=1 AND deleted=0").fetchone()[0]
     # Only where the key came from is ever sent to the browser, never the key.
     return {
         "app": "remige-studio", "models": config.MODELS, "defaults": config.get_defaults(), "projects": projects,
-        "saved": saved, "key_source": source, "library": str(config.IMAGES), "max_refs": config.MAX_REFERENCES,
+        "styles": styles, "saved": saved, "key_source": source, "library": str(config.IMAGES), "max_refs": config.MAX_REFERENCES,
+        "max_style_images": config.MAX_STYLE_IMAGES,
     }
 
 

@@ -19,7 +19,7 @@ const ICONS = {
   bookmark: "M4 2.500h8v11L8 10.500l-4 3z", folder: "M2 4.500V12.500h12V5.500H8L6.500 3.500H2z",
   sliders: "M2 5h7M12 5h2M2 11h2M7 11h7M10.500 3.500v3M5.500 9.500v3", close: "M4 4l8 8M12 4l-8 8",
   download: "M8 2.500v8M4.800 7.500L8 10.700l3.200-3.200M3 13.500h10", redo: "M13 8a5 5 0 1 1-1.500-3.600L13 6M13 2.500V6H9.500",
-  image: "M2.500 3h11v10h-11zM2.500 11l3.500-3.500 3 3 1.500-1.500 3 3M10.500 6h.01", shirt: "M6 2.500L2 4.500l1 3 1.500-.5v6.500h7V7l1.500.5 1-3-4-2a2 2 0 0 1-4 0z", trash: "M3 4.500h10M6 4.500V3h4v1.500M4.500 4.500l.5 9h6l.5-9",
+  image: "M2.500 3h11v10h-11zM2.500 11l3.500-3.500 3 3 1.500-1.500 3 3M10.500 6h.01", up: "M8 10.500v-8M4.800 5.500L8 2.300l3.200 3.200M3 13.500h10", swatch: "M2.500 2.500h4.500v4.500h-4.500zM9 2.500h4.500v4.500H9zM2.500 9h4.500v4.500h-4.500zM9 9h4.500v4.500H9z", shirt: "M6 2.500L2 4.500l1 3 1.500-.5v6.500h7V7l1.500.5 1-3-4-2a2 2 0 0 1-4 0z", trash: "M3 4.500h10M6 4.500V3h4v1.500M4.500 4.500l.5 9h6l.5-9",
   left: "M10 3L5 8l5 5", right: "M6 3l5 5-5 5", menu: "M2.500 4.500h11M2.500 8h11M2.500 11.500h11", edit: "M3 13l.6-2.800L10.800 3l2.200 2.200-7.200 7.200z",
 };
 function icon(name) {
@@ -54,10 +54,14 @@ let uploading = 0;
 let opts = null;                      // model, aspect, size, count
 let target = null;                    // project id new images go into
 let viewing = null;                   // image id open in the viewer
+let family = [];                      // every version related to the open image
+let change = "";                      // half-typed change request in the viewer
+let versions = 2;
 const startedAt = new Map();
 
 const model = (id = opts.model) => app.models.find((m) => m.id === id);
-const modelName = (id) => model(id)?.name || id;
+const modelName = (id) => id === "import" ? "Imported" : model(id)?.name || id;
+const findImage = (id) => family.find((i) => i.id === id) || images.find((i) => i.id === id);
 const date = (iso, long) => new Date(iso).toLocaleString(undefined, long
   ? { dateStyle: "medium", timeStyle: "short" } : { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
@@ -92,6 +96,13 @@ function drawSidebar() {
   $("nav-projects").replaceChildren(...(app.projects.length
     ? app.projects.map((p) => navItem("folder", p.name, view.name === "project" && view.id === p.id, () => go({ name: "project", id: p.id }), p.count))
     : [h("p", {}, "Group artwork by drop or collection.")]));
+  $("nav-styles").replaceChildren(
+    ...app.styles.map((s) => navItem("swatch", s.name, false, () => { toggleMenu(false); styleDialog(s); }, s.refs.length)),
+    navItem("plus", "New style", false, () => { toggleMenu(false); styleDialog(); }));
+  if (opts && !app.styles.some((s) => s.id === opts.style_id)) opts.style_id = null;
+  $("style").replaceChildren(h("option", { value: "" }, "No style"),
+    ...app.styles.map((s) => h("option", { value: s.id }, s.name)), h("option", { value: "new" }, "New style…"));
+  $("style").value = opts?.style_id ?? "";
   $("key-notice").hidden = Boolean(app.key_source);
   $("target").replaceChildren(h("option", { value: "" }, "No project"),
     ...app.projects.map((p) => h("option", { value: p.id }, p.name)));
@@ -109,8 +120,21 @@ function drawHead() {
   $("view-actions").replaceChildren(...(project ? [
     iconBtn("edit", "Rename project", () => nameDialog(project)),
     iconBtn("trash", "Delete project", () => confirmDeleteProject(project)),
-  ] : []));
+  ] : []), h("button", { type: "button", class: "btn quiet", onclick: () => $("import-file").click() }, icon("up"), "Import"));
 }
+const importFiles = guard(async (files) => {
+  files = [...files].filter((f) => f.type.startsWith("image/"));
+  if (!files.length) return toast("Only images can be imported.");
+  toast(`Importing ${files.length} image${files.length > 1 ? "s" : ""}.`);
+  const project = view.name === "project" ? view.id : null;
+  for (const file of files) {
+    const form = new FormData(); form.append("files", file);
+    if (project) form.append("project_id", project);
+    try { await api("/import", { method: "POST", form }); } catch (e) { toast(e.message); }
+  }
+  if (view.name === "saved") await go({ name: "recent" }); else await loadImages();
+  await refreshState();
+});
 const go = guard(async (next) => {
   toggleMenu(false);
   view = next;
@@ -239,7 +263,7 @@ function tile(img) {
       h("div", { class: "bar" },
         iconBtn("bookmark", img.saved ? "Remove from saved" : "Save", () => toggleSaved(img), { "aria-pressed": String(img.saved) }),
         iconBtn("image", "Use as reference", () => useAsReference(img)),
-        iconBtn("redo", "Regenerate", () => regenerate(img)),
+        !img.imported && iconBtn("redo", "Regenerate", () => regenerate(img)),
         iconBtn("download", "Download original", () => download(img)),
         iconBtn("trash", "Delete", () => remove(img))));
   }
@@ -287,7 +311,7 @@ async function poll() {
   polling = true;
   try {
     for (;;) {
-      const ids = images.filter((i) => i.status === "pending").map((i) => i.id);
+      const ids = [...new Set([...images, ...family].filter((i) => i.status === "pending").map((i) => i.id))];
       if (!ids.length) break;
       await new Promise((r) => setTimeout(r, 1200));
       let fresh;
@@ -295,7 +319,7 @@ async function poll() {
       const finished = fresh.filter((i) => i.status !== "pending");
       if (finished.length) {
         finished.forEach(replaceImage);
-        drawGrid();
+        drawGrid(); showFinished(finished);
         await refreshState().catch(() => {});
       }
     }
@@ -304,6 +328,8 @@ async function poll() {
 function replaceImage(img) {
   const at = images.findIndex((i) => i.id === img.id);
   if (at >= 0) images[at] = img;
+  const kin = family.findIndex((i) => i.id === img.id);
+  if (kin >= 0) family[kin] = img;
 }
 
 /* ---------- image actions ---------- */
@@ -338,15 +364,19 @@ const remove = guard(async (img) => {
   await api("/images/" + img.id, { method: "DELETE" });
   const at = images.findIndex((i) => i.id === img.id);
   images = images.filter((i) => i.id !== img.id);
+  family = family.filter((i) => i.id !== img.id);
   if (viewing === img.id) {
-    const near = images.slice(at).concat(images.slice(0, at).reverse()).find((i) => i.status === "done");
-    if (near) { viewing = near.id; drawViewer(); } else $("viewer").close();
+    const from = Math.max(at, 0);
+    const near = [...family].reverse().find((i) => i.status === "done")
+      || images.slice(from).concat(images.slice(0, from).reverse()).find((i) => i.status === "done");
+    if (near) show(near.id); else $("viewer").close();
   }
   drawGrid(); await refreshState();
   if (img.status !== "done") return;
   toast("Image deleted.", { label: "Undo", run: guard(async () => {
     await api(`/images/${img.id}/restore`, { method: "POST" });
     await loadImages(); await refreshState();
+    if (viewing) await loadFamily();
   }) });
 });
 const moveTo = guard(async (img, id) => {
@@ -356,53 +386,103 @@ const moveTo = guard(async (img, id) => {
 });
 function reusePrompt(img) {
   $("prompt").value = img.prompt; refs = [...img.refs];
-  opts = { model: img.model, aspect: img.aspect, size: img.size, tee: img.tee, count: opts.count };
-  $("viewer").close(); drawOptions(); drawRefs(); $("prompt").focus();
+  if (img.imported) refs = [];
+  else opts = { model: img.model, aspect: img.aspect, size: img.size, tee: img.tee, count: opts.count, style_id: img.style_id };
+  $("viewer").close(); drawSidebar(); drawOptions(); drawRefs(); $("prompt").focus();
 }
 
 /* ---------- viewer ---------- */
 const viewable = () => images.filter((i) => i.status === "done");
-function openViewer(id) { viewing = id; drawViewer(); if (!$("viewer").open) $("viewer").showModal(); }
+function openViewer(id) { change = ""; family = []; show(id); if (!$("viewer").open) $("viewer").showModal(); }
+function show(id) { viewing = id; drawViewer(); if (!family.some((i) => i.id === id)) { family = []; drawStrip(); loadFamily(); } }
+const loadFamily = guard(async () => {
+  const asked = viewing, data = await api(`/images/${asked}/family`);
+  if (asked !== viewing) return;
+  family = data; drawStrip(); poll();
+});
+function drawStrip() {
+  $("strip").replaceChildren(...(family.length < 2 ? [] : family.map((v, n) => {
+    if (v.status === "pending") return h("div", { class: "wait", title: "Generating" });
+    if (v.status === "failed") return h("button", { type: "button", class: "bad", title: v.error, onclick: () => toast(v.error) }, "Failed");
+    return h("button", { type: "button", title: n ? v.prompt : "Original", "aria-label": n ? `Version ${n}: ${v.prompt}` : "Original", "aria-current": v.id === viewing ? "true" : null, onclick: () => show(v.id) }, h("img", { src: v.thumb, alt: "" }));
+  })));
+}
+function showFinished(finished) {
+  if (viewing === null) return;
+  drawStrip();
+  const failed = finished.find((i) => i.status === "failed" && family.some((f) => f.id === i.id));
+  if (failed) toast(failed.error);
+  // Jump to the first new version, unless the person moved on or is mid-sentence.
+  const ready = finished.find((i) => i.status === "done" && awaited.includes(i.id));
+  if (ready && viewing === awaitedFrom && !change) { awaited = []; show(ready.id); drawStrip(); }
+}
+let awaited = [], awaitedFrom = null;
+const iterate = guard(async (img, mode) => {
+  // A change keeps the image's own look, so the chosen style only shapes new designs.
+  const list = await api(`/images/${img.id}/iterate`, { method: "POST", body: {
+    mode, prompt: change, count: versions, model: opts.model, size: opts.size, style_id: mode === "similar" ? opts.style_id : null } });
+  change = ""; awaited = list.map((i) => i.id); awaitedFrom = img.id;
+  family = [...family, ...[...list].reverse()];
+  addStarted(list); drawViewer();
+  $("strip").scrollLeft = $("strip").scrollWidth;
+});
 function step(by) {
   const list = viewable(), next = list[list.findIndex((i) => i.id === viewing) + by];
-  if (next) { viewing = next.id; drawViewer(); }
+  if (next) { change = ""; show(next.id); }
 }
 function drawViewer() {
-  const list = viewable(), at = list.findIndex((i) => i.id === viewing), img = list[at];
+  const list = viewable(), at = list.findIndex((i) => i.id === viewing), img = findImage(viewing);
   if (!img) return $("viewer").close();
+  drawStrip();
   const canvas = h("div", { class: "canvas" });
   canvas.append(h("img", { src: img.url, alt: img.prompt.slice(0, 200), title: "Click to switch between fit and full size", onclick: () => canvas.classList.toggle("full") }));
   $("stage").replaceChildren(canvas);
   if (at > 0) $("stage").append(iconBtn("left", "Previous image", () => step(-1), { class: "icon-btn step prev" }));
-  if (at < list.length - 1) $("stage").append(iconBtn("right", "Next image", () => step(1), { class: "icon-btn step next" }));
+  if (at >= 0 && at < list.length - 1) $("stage").append(iconBtn("right", "Next image", () => step(1), { class: "icon-btn step next" }));
 
   const facts = [["Model", modelName(img.model)], ["Created", date(img.created_at, true)], ["Pixels", `${img.width} × ${img.height}`],
-    ["Aspect ratio", img.aspect === "auto" ? "Auto" : img.aspect], ["Resolution", img.size === "512" ? "512px" : img.size]];
+    ...(img.imported ? [] : [["Aspect ratio", img.aspect === "auto" ? "Auto" : img.aspect], ["Resolution", img.size === "512" ? "512px" : img.size]])];
+  const usedStyle = app.styles.find((s) => s.id === img.style_id);
+  if (usedStyle) facts.push(["Style", usedStyle.name]);
+  const price = (model().sizes[opts.size] * versions).toFixed(2);
+  const wanted = h("textarea", { id: "change", rows: 2, maxlength: 20000, placeholder: "Thicker lines, drop the text, make it two colors", oninput: (e) => { change = e.target.value; apply.disabled = !change.trim(); } });
+  wanted.value = change;
+  const apply = h("button", { type: "button", class: "btn primary", disabled: !change.trim(), onclick: () => iterate(img, "change") }, "Make changes");
+  wanted.addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && change.trim()) { e.preventDefault(); iterate(img, "change"); } });
+  const howMany = h("div", { class: "choices segments", role: "group", "aria-label": "Versions", onchange: (e) => { versions = Number(e.target.value); drawViewer(); } },
+    [1, 2, 4, 8].map((n) => choice("versions", n, n === versions, [String(n)])));
+  const board = h("select", { id: "to-style", onchange: (e) => addToStyle(img, e.target.value) }, h("option", { value: "" }, "Choose a style"),
+    ...app.styles.map((s) => h("option", { value: s.id }, s.name)), h("option", { value: "new" }, "New style from this image…"));
   const button = (name, label, run, cls = "") => h("button", { type: "button", class: "btn " + cls, onclick: run }, name && icon(name), label);
   const project = h("select", { id: "move", onchange: (e) => moveTo(img, Number(e.target.value) || null) },
     h("option", { value: "" }, "No project"), ...app.projects.map((p) => h("option", { value: p.id }, p.name)));
   project.value = img.project_id ?? "";
   $("details").replaceChildren(
-    h("div", { class: "details-head" }, h("span", {}, `${at + 1} of ${list.length}${hasMore ? "+" : ""}`), iconBtn("close", "Close", () => $("viewer").close())),
-    h("p", { class: "prompt" }, img.prompt),
+    h("div", { class: "details-head" }, h("span", {}, at >= 0 ? `${at + 1} of ${list.length}${hasMore ? "+" : ""}` : "Earlier version"), iconBtn("close", "Close", () => $("viewer").close())),
+    h("p", { class: "prompt" }, img.prompt || "More like the original"),
+    h("div", { class: "iterate" }, h("label", { class: "sr", for: "change" }, "What should change?"), wanted, howMany,
+      h("div", { class: "pair" }, apply, h("button", { type: "button", class: "btn", onclick: () => iterate(img, "similar") }, "More like this")),
+      h("p", { class: "hint" }, `${versions} version${versions > 1 ? "s" : ""} with ${modelName(opts.model)} at ${opts.size === "512" ? "512px" : opts.size}, about $${price}`)),
     img.refs.length ? h("div", { class: "refs" }, img.refs.map((r) => h("img", { src: r.url, alt: "Reference: " + r.name, title: r.name }))) : "",
     h("dl", {}, facts.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
     h("div", { class: "actions" },
-      button("image", "Use as reference", () => useAsReference(img), "primary wide"),
+      button("image", "Use as reference", () => useAsReference(img)), button("shirt", "Print file", () => printDialog(img)),
       button("download", "Download", () => download(img)), button("bookmark", img.saved ? "Unsave" : "Save", () => toggleSaved(img)),
-      button("redo", "Regenerate", () => regenerate(img)), button("edit", "Reuse prompt", () => reusePrompt(img)),
-      button("shirt", "Export for print", () => printDialog(img), "wide"), button("trash", "Delete image", () => remove(img), "quiet danger wide")),
-    h("div", { class: "field" }, h("label", { for: "move" }, "Project"), project));
+      !img.imported && button("redo", "Regenerate", () => regenerate(img)), !img.imported && button("edit", "Reuse prompt", () => reusePrompt(img)),
+      button("trash", "Delete image", () => remove(img), "quiet danger wide")),
+    h("div", { class: "filing" }, h("div", { class: "field" }, h("label", { for: "to-style" }, "Add to style"), board),
+      h("div", { class: "field" }, h("label", { for: "move" }, "Project"), project)));
 }
-$("viewer").addEventListener("close", () => { viewing = null; document.body.append($("toasts")); if (view.name === "saved") loadImages().catch(() => {}); });
+$("viewer").addEventListener("close", () => { viewing = null; family = []; document.body.append($("toasts")); if (view.name === "saved") loadImages().catch(() => {}); });
 $("viewer").addEventListener("keydown", (e) => {
-  if (e.target.matches("select")) return;
+  if (e.target.matches("select, textarea, input")) return;
   if (e.key === "ArrowLeft") step(-1);
   if (e.key === "ArrowRight") step(1);
 });
 
 /* ---------- dialogs ---------- */
 function sheet(title, ...content) {
+  $("sheet").classList.remove("wide");
   $("sheet").replaceChildren(h("div", { class: "sheet-head" }, h("h2", {}, title), iconBtn("close", "Close", () => $("sheet").close())), ...content);
   $("sheet").setAttribute("aria-label", title);
   if (!$("sheet").open) $("sheet").showModal();
@@ -457,6 +537,93 @@ function openSettings() {
     h("section", {}, h("h3", {}, "Your files"), h("p", {}, "Original images are kept on this computer in:", h("code", {}, app.library))));
 }
 
+const addToStyle = guard(async (img, value) => {
+  if (!value) return;
+  const ref = await api(`/images/${img.id}/reference`, { method: "POST" });
+  if (value === "new") return styleDialog(null, [ref]);
+  const style = app.styles.find((s) => s.id === Number(value)), ids = style.refs.map((r) => r.id);
+  if (!ids.includes(ref.id)) {
+    if (ids.length >= app.max_style_images) { drawViewer(); return toast(`A style holds up to ${app.max_style_images} images. Remove one first.`); }
+    await api("/styles/" + style.id, { method: "PUT", body: { name: style.name, guide: style.guide, refs: [...ids, ref.id] } });
+    await refreshState();
+  }
+  drawViewer(); toast(`Added to ${style.name}.`);
+});
+function styleDialog(style, start = []) {
+  let board = style ? [...style.refs] : start, busy = 0;
+  const max = app.max_style_images;
+  const name = h("input", { class: "input", id: "style-name", maxlength: 80, autocomplete: "off", value: style?.name || "", placeholder: "Vintage court crests" });
+  const guide = h("textarea", { class: "input", id: "style-guide", rows: 6, maxlength: 6000, placeholder: "Filled in from your images when you save. Edit it any time to add rules, like “never use gradients”." });
+  guide.value = style?.guide || "";
+  const picker = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true, onchange: (e) => { add([...e.target.files]); e.target.value = ""; } });
+  const grid = h("div"), status = h("p", { class: "state", role: "status" });
+  const say = (text, bad) => { status.textContent = text; status.className = "state " + (bad ? "bad" : ""); };
+  const read = h("button", { type: "button", class: "btn quiet", onclick: () => describe() }, "Rewrite from images");
+  const save = h("button", { type: "submit", class: "btn primary" }, "Save style");
+  const draw = () => {
+    grid.className = board.length || busy ? "board" : "board-empty";
+    grid.replaceChildren(...(board.length || busy ? [
+      ...board.map((r) => h("div", { class: "ref" }, h("img", { src: r.url, alt: r.name }),
+        h("button", { type: "button", "aria-label": "Remove " + r.name, onclick: () => { board = board.filter((x) => x !== r); draw(); } }, icon("close")))),
+      ...Array.from({ length: busy }, () => h("div", { class: "ref loading" }))]
+      : [h("p", {}, "Drop in 5 to 15 images you love. They can come from anywhere.")]));
+    read.disabled = !board.length || busy > 0; save.disabled = busy > 0;
+  };
+  const merge = (list) => { for (const r of list) if (board.length < max && !board.some((x) => x.id === r.id)) board.push(r); };
+  async function add(files) {
+    files = files.filter((f) => f.type.startsWith("image/"));
+    const room = max - board.length;
+    if (files.length > room) say(`A style holds up to ${max} images.`, true);
+    files = files.slice(0, Math.max(0, room)); busy += files.length; draw();
+    await Promise.all(files.map(async (file) => {
+      const form = new FormData(); form.append("files", file);
+      try { merge(await api("/refs", { method: "POST", form })); } catch (e) { say(e.message, true); }
+      busy--; draw();
+    }));
+  }
+  async function addSaved() {
+    try {
+      const list = (await api("/images?view=saved")).images.filter((i) => i.status === "done").slice(0, max);
+      if (!list.length) return say("You haven't saved any artwork yet.", true);
+      for (const i of list) merge([await api(`/images/${i.id}/reference`, { method: "POST" })]);
+      draw();
+    } catch (e) { say(e.message, true); }
+  }
+  async function describe() {
+    save.disabled = read.disabled = true; say("Studying your images");
+    try { guide.value = (await api("/styles/describe", { method: "POST", body: { refs: board.map((r) => r.id) } })).guide; say(""); return true; }
+    catch (e) { say(e.message, true); return false; }
+    finally { draw(); }
+  }
+  const form = h("form", { onsubmit: async (e) => {
+    e.preventDefault();
+    if (!name.value.trim()) { say("Give the style a name.", true); return name.focus(); }
+    // If the images can't be read, they still work as references without a written guide.
+    const written = guide.value.trim() || !board.length || await describe();
+    try {
+      const saved = await api(style ? "/styles/" + style.id : "/styles", { method: style ? "PUT" : "POST", body: { name: name.value, guide: guide.value, refs: board.map((r) => r.id) } });
+      opts.style_id = saved.id; await refreshState(); drawGenerate(); saveDraft(); $("sheet").close();
+      if (viewing) drawViewer();
+      toast(written ? `“${name.value.trim()}” is on for new images.` : "Style saved without a written guide. Open it to try again.");
+    } catch (err) { say(err.message, true); }
+  } },
+    h("div", { class: "field" }, h("label", { for: "style-name" }, "Name"), name),
+    h("div", { class: "field" }, h("label", {}, "Images you like"), grid, picker,
+      h("div", { class: "board-actions" }, h("button", { type: "button", class: "btn", onclick: () => picker.click() }, icon("up"), "Add images"),
+        h("button", { type: "button", class: "btn quiet", onclick: addSaved }, "Add saved artwork"))),
+    h("div", { class: "field" }, h("div", { class: "split" }, h("label", { for: "style-guide" }, "Style guide"), read), guide),
+    status,
+    h("div", { class: "row split" }, style ? h("button", { type: "button", class: "btn quiet danger", onclick: guard(async () => {
+      await api("/styles/" + style.id, { method: "DELETE" }); $("sheet").close(); await refreshState();
+      toast("Style deleted.", { label: "Undo", run: guard(async () => { await api("/styles", { method: "POST", body: { name: style.name, guide: style.guide, refs: style.refs.map((r) => r.id) } }); await refreshState(); }) });
+    }) }, "Delete style") : h("span"), save));
+  form.addEventListener("dragover", (e) => { e.preventDefault(); e.stopPropagation(); });
+  form.addEventListener("drop", (e) => { e.preventDefault(); e.stopPropagation(); add([...e.dataTransfer.files]); });
+  sheet(style ? "Edit style" : "New style", form);
+  $("sheet").classList.add("wide");
+  $("sheet").addEventListener("close", () => { if (viewing) drawViewer(); }, { once: true });
+  draw(); name.focus();
+}
 function printDialog(img) {
   let size = "front", remove = true, shirt = img.tee || "dark", url = null, turn = 0;
   const proof = h("div", { class: "proof" }), facts = h("p", { class: "state", role: "status" });
@@ -505,6 +672,11 @@ $("prompt").addEventListener("input", () => { drawGenerate(); saveDraft(); });
 $("clear").onclick = clearPrompt;
 $("add-refs").onclick = () => $("file").click();
 $("file").onchange = (e) => { upload(e.target.files); e.target.value = ""; };
+$("import-file").onchange = (e) => { importFiles(e.target.files); e.target.value = ""; };
+$("style").onchange = (e) => {
+  if (e.target.value === "new") { e.target.value = opts.style_id ?? ""; return styleDialog(); }
+  opts.style_id = Number(e.target.value) || null; saveDraft();
+};
 $("target").onchange = (e) => { target = Number(e.target.value) || null; };
 $("composer").addEventListener("submit", (e) => { e.preventDefault(); generate(); });
 $("composer").addEventListener("change", (e) => {
@@ -524,9 +696,22 @@ $("prompt").addEventListener("paste", (e) => {
   if (files.length) { e.preventDefault(); upload(files); }
 });
 const hasFiles = (e) => e.dataTransfer?.types.includes("Files");
-addEventListener("dragover", (e) => { if (hasFiles(e)) { e.preventDefault(); $("dropzone").classList.add("dragging"); } });
-addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("dropzone").classList.remove("dragging"); });
-addEventListener("drop", (e) => { $("dropzone").classList.remove("dragging"); if (hasFiles(e)) { e.preventDefault(); upload(e.dataTransfer.files); } });
+// Files dropped on the gallery join the library; anywhere else they become references.
+const overGallery = (e) => Boolean(e.target.closest?.("#gallery"));
+function markDrop(where) { $("dropzone").classList.toggle("dragging", where === "refs"); $("gallery").classList.toggle("dragging", where === "library"); }
+addEventListener("dragover", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  if (!document.querySelector("dialog[open]")) markDrop(overGallery(e) ? "library" : "refs");
+});
+addEventListener("dragleave", (e) => { if (!e.relatedTarget) markDrop(null); });
+addEventListener("drop", (e) => {
+  markDrop(null);
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  if (document.querySelector("dialog[open]")) return;
+  (overGallery(e) ? importFiles : upload)(e.dataTransfer.files);
+});
 $("more").onclick = guard(async () => {
   const asked = view, data = await api(listPath(images.at(-1).id));
   if (asked !== view) return;
