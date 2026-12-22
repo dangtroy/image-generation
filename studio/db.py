@@ -48,6 +48,9 @@ def init() -> None:
     with connect() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        columns = [row["name"] for row in conn.execute("PRAGMA table_info(generations)")]
+        if "tee" not in columns:
+            conn.execute("ALTER TABLE generations ADD COLUMN tee TEXT")
         conn.execute(
             "UPDATE images SET status='failed', error_kind='interrupted', "
             "error='The studio was closed before this finished.' WHERE status='pending'"

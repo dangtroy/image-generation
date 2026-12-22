@@ -17,6 +17,20 @@ TRANSIENT = {408, 500, 502, 503, 504}
 KEYS_URL = "https://aistudio.google.com/api-keys"
 
 
+TEE_BRIEF = (
+    "Create a T-shirt print graphic. Show only the artwork itself, flat and front-on, large and centered, "
+    "with nothing cut off and a small clear margin on all sides. The background must be one completely flat, "
+    "solid, pure {color} that reaches every edge, with no gradient, texture, vignette, shadow or frame. "
+    "Do not show a T-shirt, garment, person or mockup. Keep edges crisp.\n\nArtwork: "
+)
+TEE_COLORS = {"dark": "black (#000000)", "light": "white (#FFFFFF)"}
+
+
+def with_tee_brief(prompt: str, tee) -> str:
+    """The tee color doubles as the background, so removing it lets the shirt show through."""
+    return TEE_BRIEF.format(color=TEE_COLORS[tee]) + prompt if tee else prompt
+
+
 class StudioError(Exception):
     """A failure with a message that tells the person what to do."""
 

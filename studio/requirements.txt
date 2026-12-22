@@ -1,6 +1,7 @@
 # google-genai 1.47.0 is the last release for Python 3.9; newer Pythons get newer SDKs.
 google-genai>=1.47.0
 Pillow>=11.0
+numpy>=2.0
 fastapi>=0.115
 uvicorn>=0.30
 python-multipart>=0.0.12

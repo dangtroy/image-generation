@@ -19,7 +19,7 @@ const ICONS = {
   bookmark: "M4 2.500h8v11L8 10.500l-4 3z", folder: "M2 4.500V12.500h12V5.500H8L6.500 3.500H2z",
   sliders: "M2 5h7M12 5h2M2 11h2M7 11h7M10.500 3.500v3M5.500 9.500v3", close: "M4 4l8 8M12 4l-8 8",
   download: "M8 2.500v8M4.800 7.500L8 10.700l3.200-3.200M3 13.500h10", redo: "M13 8a5 5 0 1 1-1.500-3.600L13 6M13 2.500V6H9.500",
-  image: "M2.500 3h11v10h-11zM2.500 11l3.500-3.500 3 3 1.500-1.500 3 3M10.500 6h.01", trash: "M3 4.500h10M6 4.500V3h4v1.500M4.500 4.500l.5 9h6l.5-9",
+  image: "M2.500 3h11v10h-11zM2.500 11l3.500-3.500 3 3 1.500-1.500 3 3M10.500 6h.01", shirt: "M6 2.500L2 4.500l1 3 1.500-.5v6.500h7V7l1.500.5 1-3-4-2a2 2 0 0 1-4 0z", trash: "M3 4.500h10M6 4.500V3h4v1.500M4.500 4.500l.5 9h6l.5-9",
   left: "M10 3L5 8l5 5", right: "M6 3l5 5-5 5", menu: "M2.500 4.500h11M2.500 8h11M2.500 11.500h11", edit: "M3 13l.6-2.800L10.800 3l2.200 2.200-7.200 7.200z",
 };
 function icon(name) {
@@ -141,6 +141,8 @@ function drawOptions() {
   // Plain object keys like "512" sort first, which is the order we want.
   $("sizes").replaceChildren(...Object.keys(m.sizes).map((s) => choice("size", s, s === opts.size, [s === "512" ? "512px" : s])));
   $("counts").replaceChildren(...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => choice("count", n, n === opts.count, [String(n)])));
+  $("tees").replaceChildren(...[["", "Anything"], ["dark", "Dark tee"], ["light", "Light tee"]].map(([v, t]) => choice("tee", v, v === (opts.tee || ""), [t])));
+  $("tee-hint").hidden = !opts.tee;
   if (focused) document.querySelector(`input[name="${focused.name}"]:checked`)?.focus();
   drawGenerate();
 }
@@ -354,7 +356,7 @@ const moveTo = guard(async (img, id) => {
 });
 function reusePrompt(img) {
   $("prompt").value = img.prompt; refs = [...img.refs];
-  opts = { model: img.model, aspect: img.aspect, size: img.size, count: opts.count };
+  opts = { model: img.model, aspect: img.aspect, size: img.size, tee: img.tee, count: opts.count };
   $("viewer").close(); drawOptions(); drawRefs(); $("prompt").focus();
 }
 
@@ -389,7 +391,7 @@ function drawViewer() {
       button("image", "Use as reference", () => useAsReference(img), "primary wide"),
       button("download", "Download", () => download(img)), button("bookmark", img.saved ? "Unsave" : "Save", () => toggleSaved(img)),
       button("redo", "Regenerate", () => regenerate(img)), button("edit", "Reuse prompt", () => reusePrompt(img)),
-      button("trash", "Delete image", () => remove(img), "quiet danger wide")),
+      button("shirt", "Export for print", () => printDialog(img), "wide"), button("trash", "Delete image", () => remove(img), "quiet danger wide")),
     h("div", { class: "field" }, h("label", { for: "move" }, "Project"), project));
 }
 $("viewer").addEventListener("close", () => { viewing = null; document.body.append($("toasts")); if (view.name === "saved") loadImages().catch(() => {}); });
@@ -455,6 +457,40 @@ function openSettings() {
     h("section", {}, h("h3", {}, "Your files"), h("p", {}, "Original images are kept on this computer in:", h("code", {}, app.library))));
 }
 
+function printDialog(img) {
+  let size = "front", remove = true, shirt = img.tee || "dark", url = null, turn = 0;
+  const proof = h("div", { class: "proof" }), facts = h("p", { class: "state", role: "status" });
+  const save = h("button", { type: "button", class: "btn primary", onclick: () => h("a", { href: path(false), download: "" }).click() }, "Download print file");
+  const path = (preview) => `/api/images/${img.id}/print?size=${size}&remove=${remove}` + (preview ? "&preview=true" : "");
+  async function draw() {
+    const mine = ++turn;
+    proof.className = "proof " + shirt; proof.replaceChildren("Preparing the print file"); facts.textContent = ""; save.disabled = true;
+    try {
+      const reply = await fetch(path(true));
+      if (!reply.ok) throw new Error((await reply.json()).detail);
+      const info = JSON.parse(reply.headers.get("X-Print")), blob = await reply.blob();
+      if (mine !== turn) return;
+      if (url) URL.revokeObjectURL(url);
+      url = URL.createObjectURL(blob);
+      proof.replaceChildren(h("img", { src: url, alt: "Print preview" }));
+      const sharp = info.native_dpi >= 200;
+      facts.className = "state " + (sharp ? "good" : "bad");
+      facts.textContent = `${info.width_in} × ${info.height_in} in at 300 DPI. ` + (info.native_dpi >= 300 ? "Full detail at this size."
+        : `The artwork itself has ${info.native_dpi} DPI of real detail, ${sharp ? "which prints well." : "so it may print soft. " + (img.size === "4K" ? "Use a smaller print size, or ask for artwork that fills the frame." : "Generate it at 4K.")}`);
+      save.disabled = false;
+    } catch (e) { if (mine === turn) proof.replaceChildren(e.message || "Couldn't prepare the print file."); }
+  }
+  const group = (label, name, options, current, set) => h("fieldset", { onchange: (e) => { set(e.target.value); draw(); } }, h("legend", {}, label),
+    h("div", { class: "choices segments" }, options.map(([v, t]) => choice(name, v, v === current, [t]))));
+  sheet("Export for print", proof,
+    group("Print size, up to", "print-size", [["front", "Front 12×16"], ["oversized", "Oversized 15×18"], ["chest", "Chest 4×4"]], size, (v) => { size = v; }),
+    group("Background", "print-back", [["yes", "Transparent"], ["no", "Keep"]], "yes", (v) => { remove = v === "yes"; }),
+    group("Preview on", "print-shirt", [["dark", "Dark tee"], ["light", "Light tee"]], shirt, (v) => { shirt = v; }),
+    facts, h("div", { class: "row end" }, save));
+  $("sheet").addEventListener("close", () => { turn++; if (url) URL.revokeObjectURL(url); }, { once: true });
+  draw();
+}
+
 /* ---------- wiring ---------- */
 $("menu").append(icon("menu"));
 $("new-project").append(icon("plus"), h("span", {}, "New project"));
@@ -473,8 +509,10 @@ $("target").onchange = (e) => { target = Number(e.target.value) || null; };
 $("composer").addEventListener("submit", (e) => { e.preventDefault(); generate(); });
 $("composer").addEventListener("change", (e) => {
   const { name, value } = e.target;
-  if (!["model", "aspect", "size", "count"].includes(name)) return;
-  opts[name] = name === "count" ? Number(value) : value;
+  if (!["model", "aspect", "size", "count", "tee"].includes(name)) return;
+  opts[name] = name === "count" ? Number(value) : value || null;
+  // One 4K image at a time: finals cost the most, so extra copies are a choice.
+  if (name === "tee" && value) Object.assign(opts, { model: "gemini-3-pro-image", aspect: "4:5", size: "4K", count: 1 });
   drawOptions(); saveDraft();
 });
 document.addEventListener("keydown", (e) => {

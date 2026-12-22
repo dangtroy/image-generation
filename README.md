@@ -14,6 +14,10 @@ It only adds `studio/` and `REMIGE Studio.command` (plus any missing `.gitignore
 
 After that, double-click **REMIGE Studio.command** to start. Close its window to quit.
 
+## Print-ready tees
+
+Set **Artwork for** to Dark tee or Light tee. That switches to Nano Banana Pro, 4:5 and 4K, and asks for isolated artwork on a flat background. Then open the image and choose **Export for print** for a transparent, 300 DPI PNG at real print size.
+
 ## Where things live
 
 | | |

@@ -197,3 +197,48 @@ def test_env_formats(line):
 def test_other_websites_are_refused():
     assert client.get("/api/state", headers={"host": "evil.example"}).status_code == 403
     assert client.post("/api/projects", json={"name": "x"}, headers={"origin": "https://evil.example"}).status_code == 403
+
+
+def test_tee_artwork_exports_as_print_file():
+    image = generate(model="gemini-3-pro-image", size="4K", tee="dark")[0]
+    sent = fake_gemini.requests[0]["body"]["contents"][0]["parts"][-1]["text"]
+    assert "pure black" in sent and sent.endswith("feather crest")
+    assert image["prompt"] == "feather crest" and image["tee"] == "dark"
+    again = finish(client.post("/api/images/%d/regenerate" % image["id"]).json())[0]
+    assert again["tee"] == "dark"
+
+    reply = client.get("/api/images/%d/print?size=front" % image["id"])
+    art = Image.open(io.BytesIO(reply.content))
+    assert art.mode == "RGBA" and round(art.info["dpi"][0]) == 300
+    assert art.width <= 3600 and art.height <= 4800 and (art.width == 3600 or art.height == 4800)
+    assert art.getpixel((0, art.height - 1))[3] == 0 and art.getchannel("A").getextrema()[1] == 255
+    assert "print-" in reply.headers["content-disposition"]
+
+
+def test_knock_out_leaves_no_halo():
+    from studio import printfile
+    ink, back = (230, 60, 40), (0, 0, 0)
+    image = Image.new("RGB", (100, 100), back)
+    image.paste(ink, (20, 20, 80, 80))
+    image.paste(back, (40, 40, 60, 60))  # a hole inside the art, like the middle of an O
+    image.paste((23, 6, 4), (19, 20, 20, 80))  # 10% blended edge
+    out = printfile.knock_out(image)
+    assert out.getpixel((50, 50))[3] == 0 and out.getpixel((30, 30)) == ink + (255,)
+    on_black = Image.alpha_composite(Image.new("RGBA", out.size, (0, 0, 0, 255)), out)
+    assert max(abs(a - b) for a, b in zip(on_black.getpixel((19, 50)), (23, 6, 4))) <= 2
+
+
+def test_uneven_background_is_refused_but_can_be_kept():
+    image = generate(size="512")[0]
+    noisy = next(config.IMAGES.glob("remige-%05d.*" % image["id"]))
+    noisy.write_bytes(png((400, 500)))
+    path = "/api/images/%d/print" % image["id"]
+    assert client.get(path).status_code == 422
+    assert Image.open(io.BytesIO(client.get(path + "?remove=false").content)).mode == "RGB"
+
+
+def test_older_library_is_upgraded():
+    with db.connect() as conn:
+        conn.execute("ALTER TABLE generations DROP COLUMN tee")
+    db.init()
+    assert generate(tee="light")[0]["tee"] == "light"

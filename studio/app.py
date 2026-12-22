@@ -7,16 +7,16 @@ import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional
+from typing import List, Literal, Optional
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
-from . import config, db, gemini
+from . import config, db, gemini, printfile
 
 log = logging.getLogger("studio")
 workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="generate")
@@ -60,6 +60,7 @@ class GenerateIn(BaseModel):
     count: int = Field(ge=1, le=config.MAX_VARIATIONS)
     refs: List[str] = Field(default_factory=list, max_length=config.MAX_REFERENCES)
     project_id: Optional[int] = None
+    tee: Optional[Literal["dark", "light"]] = None
 
 
 class ImagePatch(BaseModel):
@@ -83,7 +84,7 @@ class KeyIn(BaseModel):
 
 
 IMAGE_SQL = (
-    "SELECT i.*, g.prompt, g.model, g.aspect, g.size, g.refs FROM images i "
+    "SELECT i.*, g.prompt, g.model, g.aspect, g.size, g.refs, g.tee FROM images i "
     "JOIN generations g ON g.id = i.generation_id "
 )
 
@@ -106,7 +107,7 @@ def images_out(conn, rows) -> list:
             "id": row["id"], "status": row["status"], "error": row["error"], "error_kind": row["error_kind"],
             "project_id": row["project_id"], "saved": bool(row["saved"]), "created_at": row["created_at"],
             "width": row["width"], "height": row["height"], "prompt": row["prompt"], "model": row["model"],
-            "aspect": row["aspect"], "size": row["size"],
+            "aspect": row["aspect"], "size": row["size"], "tee": row["tee"],
             "refs": [known[r] for r in json.loads(row["refs"]) if r in known],
             "url": "/files/images/" + row["file"] if done else None,
             "thumb": "/files/thumbs/%d.webp" % row["id"] if done else None,
@@ -198,7 +199,7 @@ def run_job(image_id: int) -> None:
         if not key:
             raise gemini.StudioError("key", "No API key found. Add one in Settings.")
         data, mime = gemini.generate_image(
-            key, row["model"], row["prompt"], row["aspect"], row["size"], [load_reference(r) for r in refs]
+            key, row["model"], gemini.with_tee_brief(row["prompt"], row["tee"]), row["aspect"], row["size"], [load_reference(r) for r in refs]
         )
         # Keep Google's bytes exactly as delivered, even if a preview can't be made.
         filename = "remige-%05d.%s" % (image_id, EXTENSIONS.get(mime, "png"))
@@ -220,7 +221,7 @@ def run_job(image_id: int) -> None:
             )
 
 
-def start(prompt, model, aspect, size, refs, project_id, count) -> list:
+def start(prompt, model, aspect, size, refs, project_id, count, tee) -> list:
     if not config.find_key()[0]:
         raise HTTPException(409, "Add your Google API key in Settings first.")
     with db.connect() as conn:
@@ -230,8 +231,8 @@ def start(prompt, model, aspect, size, refs, project_id, count) -> list:
                 raise HTTPException(400, "A reference image is missing. Add it again.")
         stamp = db.now()
         generation = conn.execute(
-            "INSERT INTO generations (prompt, model, aspect, size, refs, created_at) VALUES (?,?,?,?,?,?)",
-            (prompt, model, aspect, size, json.dumps(refs), stamp),
+            "INSERT INTO generations (prompt, model, aspect, size, refs, tee, created_at) VALUES (?,?,?,?,?,?,?)",
+            (prompt, model, aspect, size, json.dumps(refs), tee, stamp),
         ).lastrowid
         ids = [
             conn.execute(
@@ -253,14 +254,14 @@ def create_generation(body: GenerateIn):
     if not prompt:
         raise HTTPException(400, "Write a prompt first.")
     check_options(body.model, body.aspect, body.size)
-    return start(prompt, body.model, body.aspect, body.size, list(dict.fromkeys(body.refs)), body.project_id, body.count)
+    return start(prompt, body.model, body.aspect, body.size, list(dict.fromkeys(body.refs)), body.project_id, body.count, body.tee)
 
 
 @app.post("/api/images/{image_id}/regenerate")
 def regenerate(image_id: int):
     with db.connect() as conn:
         row = get_image(conn, image_id)
-    return start(row["prompt"], row["model"], row["aspect"], row["size"], json.loads(row["refs"]), row["project_id"], 1)
+    return start(row["prompt"], row["model"], row["aspect"], row["size"], json.loads(row["refs"]), row["project_id"], 1, row["tee"])
 
 
 # ---------- images ----------
@@ -340,6 +341,26 @@ def download(image_id: int):
     if row["status"] != "done":
         raise HTTPException(400, "That image isn't finished yet.")
     return FileResponse(config.IMAGES / row["file"], media_type=row["mime"], filename=row["file"])
+
+
+@app.get("/api/images/{image_id}/print")
+def print_file(image_id: int, size: Literal["front", "oversized", "chest"] = "front", remove: bool = True, preview: bool = False):
+    with db.connect() as conn:
+        row = get_image(conn, image_id)
+    if row["status"] != "done":
+        raise HTTPException(400, "That image isn't finished yet.")
+    image = Image.open(config.IMAGES / row["file"])
+    try:
+        art, info = printfile.build(image, size, remove)
+    except printfile.NotFlat:
+        raise HTTPException(422, "The background isn't one flat color, so it can't be removed cleanly. Generate with Dark tee or Light tee on, or keep the background.")
+    if preview:
+        art.thumbnail((900, 900))
+        out = io.BytesIO()
+        art.save(out, "WEBP", quality=88)
+        return Response(out.getvalue(), media_type="image/webp", headers={"X-Print": json.dumps(info)})
+    name = "remige-%05d-print-%gx%gin.png" % (image_id, info["width_in"], info["height_in"])
+    return Response(printfile.encode(art), media_type="image/png", headers={"Content-Disposition": 'attachment; filename="%s"' % name})
 
 
 @app.post("/api/refs")

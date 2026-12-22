@@ -40,12 +40,16 @@ FREE_TIER = error(
 )
 
 
-def artwork(ratio, size):
+def artwork(ratio, size, prompt=""):
     width_part, height_part = (int(n) for n in (ratio or "1:1").split(":"))
     base = {"512": 256, "1K": 512, "2K": 1024, "4K": 2048}.get(size, 512)
     scale = base / (width_part * height_part) ** 0.5
     w, h = int(width_part * scale), int(height_part * scale)
     ground, ink = random.choice([("#e9e7e1", "#1d2b24"), ("#20372d", "#e6e2d6"), ("#17181a", "#c9ccd0"), ("#8c3b2e", "#f0e9dd"), ("#c8d0d6", "#22303c")])
+    if "pure black" in prompt:
+        ground, ink = "#000000", "#e6e2d6"
+    if "pure white" in prompt:
+        ground, ink = "#ffffff", "#20372d"
     image = Image.new("RGB", (w, h), ground)
     draw = ImageDraw.Draw(image)
     cx, cy, r = w / 2, h * 0.68, min(w, h) * 0.09
@@ -92,7 +96,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"candidates": [{"content": {"parts": [{"text": "Which bird?"}]}, "finishReason": "STOP"}]})
         cfg = body["generationConfig"]["imageConfig"]
         draft = {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"draft").decode()}, "thought": True}
-        data = base64.b64encode(artwork(cfg.get("aspectRatio"), cfg.get("imageSize"))).decode()
+        data = base64.b64encode(artwork(cfg.get("aspectRatio"), cfg.get("imageSize"), prompt)).decode()
         self.reply(200, {"candidates": [{"content": {"parts": [draft, {"inlineData": {"mimeType": "image/png", "data": data}}]}, "finishReason": "STOP"}]})
 
 
