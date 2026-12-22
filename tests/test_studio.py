@@ -84,7 +84,7 @@ def test_editing_with_several_references_and_regenerate():
     refs = [upload(png()).json()[0]["id"], upload(png(fmt="GIF"), "b.gif").json()[0]["id"]]
     image = generate(refs=refs)[0]
     parts = fake_gemini.requests[0]["body"]["contents"][0]["parts"]
-    assert len(parts) == 3 and parts[-1]["text"] == "feather crest"
+    assert len(parts) == 3 and parts[-1]["text"].startswith("feather crest")
     assert {p["inlineData"]["mimeType"] for p in parts[:2]} == {"image/png"}
     again = finish(client.post("/api/images/%d/regenerate" % image["id"]).json())[0]
     assert again["id"] != image["id"] and [r["id"] for r in again["refs"]] == refs
@@ -202,7 +202,7 @@ def test_other_websites_are_refused():
 def test_tee_artwork_exports_as_print_file():
     image = generate(model="gemini-3-pro-image", size="4K", tee="dark")[0]
     sent = fake_gemini.requests[0]["body"]["contents"][0]["parts"][-1]["text"]
-    assert "pure black" in sent and sent.endswith("feather crest")
+    assert "pure black" in sent and "Artwork: feather crest\n" in sent
     assert image["prompt"] == "feather crest" and image["tee"] == "dark"
     again = finish(client.post("/api/images/%d/regenerate" % image["id"]).json())[0]
     assert again["tee"] == "dark"
@@ -264,7 +264,7 @@ def test_style_board_steers_generation(model, limit):
     assert len(parts) == 1 + limit + 1
     text = parts[-1]["text"]
     assert "images 2 to %d as style references" % (limit + 1) in text
-    assert "Bold linework." in text and text.endswith("feather crest")
+    assert "Bold linework." in text and "\n\nfeather crest\n" in text
 
 
 def test_style_never_exceeds_reference_limit():
@@ -298,7 +298,7 @@ def test_import_then_iterate_keeps_the_family_together():
 
     options = {"model": "gemini-3.1-flash-image", "size": "1K"}
     first = finish(client.post(path + "/iterate", json={"mode": "change", "prompt": "make it green", "count": 2, **options}).json())
-    assert len(sent_parts()) == 2 and sent_parts()[-1]["text"].endswith("Change: make it green")
+    assert len(sent_parts()) == 2 and "Change: make it green\n" in sent_parts()[-1]["text"]
     second = finish(client.post("/api/images/%d/iterate" % first[0]["id"], json={"mode": "similar", "count": 1, **options}).json())[0]
     assert second["status"] == "done" and "same collection" in sent_parts(2)[-1]["text"]
     expected = [imported["id"], *sorted(i["id"] for i in first), second["id"]]
@@ -316,3 +316,19 @@ def test_iterating_keeps_shape_and_tee_background():
     assert "pure white" not in sent_parts(1)[-1]["text"] and "solid white (#FFFFFF)" in sent_parts(1)[-1]["text"]
     changed = finish(client.post(path, json={**body, "model": "gemini-3-pro-image"}).json())[0]
     assert changed["aspect"] == "auto" and changed["tee"] == "light"
+
+
+@pytest.mark.parametrize("prompt,mode,expected", [
+    ("a feather", None, "must contain no text"),
+    ("a feather. No text, no other objects.", None, "must contain no text"),
+    ('crest with "REMIGE" below', None, 'exactly: "REMIGE"'),
+    ("crest that says REMIGE", None, "only the wording described"),
+    ("thicker lines", "change", "Do not add any new text"),
+    ("remove the text", "change", "Do not add any new text"),
+    ('remove the word "SMASH"', "change", "Do not add any new text"),
+    ("a feather", "similar", "must contain no text"),
+])
+def test_wording_is_off_unless_asked_for(prompt, mode, expected):
+    from studio import gemini
+    for tee in (None, "dark"):
+        assert expected in gemini.compose(prompt, tee, mode).split("\n\n")[-1]

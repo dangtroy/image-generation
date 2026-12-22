@@ -39,11 +39,33 @@ READER_MODELS = ("gemini-3.8-flash", "gemini-flash-latest")
 READER_BRIEF = (
     "These images show the graphic style a designer wants. Write a style guide that an image model can follow "
     "to make NEW artwork in the same style. Describe only what the images share: drawing or print technique, "
-    "line quality, level of detail, color palette, texture and wear, composition and use of space, lettering, "
-    "era and mood. Be concrete and visual. Do not describe the subject of any one image, and do not name artists, "
+    "line quality, level of detail, color palette, texture and wear, composition and use of space, "
+    "era and mood. Ignore any words, lettering, logos or watermarks in the images and do not mention them. Be concrete and visual. Do not describe the subject of any one image, and do not name artists, "
     "brands or logos. End with one line starting with 'Avoid:' listing what would break the style. "
     "Plain text, under 150 words, no headings or bullet symbols."
 )
+
+
+QUOTED = re.compile(r'"([^"\n]{1,120})"|“([^”\n]{1,120})”')
+NO_TEXT = re.compile(r"\b(?:no|without|remove|drop|delete|avoid|never)\b[^.,;\n]*", re.I)
+WANTS_TEXT = re.compile(r"\b(?:text|words?|wording|letters|lettering|typography|slogan|says|saying|reads|monogram|numerals?|jersey number)\b", re.I)
+
+
+def text_rule(prompt: str, mode=None) -> str:
+    """Image models love inventing words, so wording is off unless the prompt asks for it."""
+    allowed = prompt if QUOTED.search(NO_TEXT.sub("", prompt)) else ""
+    quoted = [a or b for a, b in QUOTED.findall(allowed)]
+    if quoted:
+        return "The only wording allowed is exactly: %s. Spell it exactly. Add no other text, letters or numbers." % (
+            ", ".join('"%s"' % q for q in quoted))
+    if WANTS_TEXT.search(NO_TEXT.sub("", prompt)):
+        return "Include only the wording described above. Add no other text, letters or numbers."
+    if mode == "change":
+        return "Do not add any new text, letters, numbers, logos, signatures or watermarks."
+    return (
+        "The image must contain no text of any kind: no words, letters, numbers, captions, labels, logos, signatures "
+        "or watermarks. If a reference image or the style guide includes lettering, leave it out."
+    )
 
 
 def compose(prompt: str, tee=None, mode=None, guide: str = "", content_count: int = 0, style_count: int = 0) -> str:
@@ -60,13 +82,14 @@ def compose(prompt: str, tee=None, mode=None, guide: str = "", content_count: in
     if mode == "change":
         if tee:
             parts.append("This is an isolated T-shirt graphic. Keep the background one flat, solid %s." % TEE_COLORS[tee])
-        parts.append(CHANGE_BRIEF + prompt)
+        parts += [CHANGE_BRIEF + prompt, text_rule(prompt, mode)]
         return "\n\n".join(parts)
     if mode == "similar":
         parts.append(SIMILAR_BRIEF)
     # The tee color doubles as the background, so removing it lets the shirt show through.
     parts.append(TEE_BRIEF.format(color=TEE_COLORS[tee]) + prompt if tee else
                  "Direction: " + prompt if mode == "similar" and prompt else prompt)
+    parts.append(text_rule(prompt))
     return "\n\n".join(p for p in parts if p)
 
 
