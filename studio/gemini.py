@@ -1,0 +1,152 @@
+"""Everything that talks to Google's Gemini API."""
+from __future__ import annotations
+
+import json
+import re
+import time
+import warnings
+
+warnings.filterwarnings("ignore", category=FutureWarning, module=r"google\..*")
+
+from google import genai  # noqa: E402
+from google.genai import errors, types  # noqa: E402
+
+TIMEOUT_MS = 300_000
+RETRY_DELAYS = (2, 6)
+TRANSIENT = {408, 500, 502, 503, 504}
+KEYS_URL = "https://aistudio.google.com/api-keys"
+
+
+class StudioError(Exception):
+    """A failure with a message that tells the person what to do."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+
+
+def _client(key: str) -> genai.Client:
+    return genai.Client(api_key=key, http_options=types.HttpOptions(timeout=TIMEOUT_MS))
+
+
+def build_config(aspect: str, size: str) -> types.GenerateContentConfig:
+    ratio = None if aspect == "auto" else aspect
+    options = {}
+    if "image_size" in types.ImageConfig.model_fields:
+        image = types.ImageConfig(aspect_ratio=ratio, image_size=size)
+    else:
+        # google-genai 1.47 has no image_size field, though the API accepts it.
+        image = types.ImageConfig(aspect_ratio=ratio)
+        options["http_options"] = types.HttpOptions(
+            timeout=TIMEOUT_MS,
+            extra_body={"generationConfig": {"imageConfig": {"imageSize": size}}},
+        )
+    return types.GenerateContentConfig(
+        response_modalities=["TEXT", "IMAGE"], image_config=image, **options
+    )
+
+
+def explain(exc: Exception) -> StudioError:
+    """Turn an SDK or network failure into something actionable."""
+    if isinstance(exc, StudioError):
+        return exc
+    if not isinstance(exc, errors.APIError):
+        name = type(exc).__name__.lower()
+        if "timeout" in name:
+            return StudioError("network", "Google took too long to answer. Try again, or use a smaller size.")
+        if "connect" in name or "network" in name or "protocol" in name:
+            return StudioError("network", "Couldn't reach Google. Check your internet connection and try again.")
+        return StudioError("unknown", "Something went wrong while generating (%s). Try again." % type(exc).__name__)
+
+    code = exc.code
+    detail = exc.message or ""
+    try:
+        blob = (json.dumps(exc.details) + " " + detail).lower()
+    except (TypeError, ValueError):
+        blob = detail.lower()
+
+    if "api_key_invalid" in blob or "api key not valid" in blob or "api key expired" in blob or code == 401:
+        return StudioError("key", "Google rejected the API key. Add a valid one in Settings.")
+    if code == 429:
+        if re.search(r"free_?-?tier", blob):
+            if re.search(r"limit: 0\b", blob):
+                return StudioError(
+                    "billing",
+                    "Google still treats this API key as free tier, and this model has no free quota. "
+                    "The key has to belong to the same Google project as your credit.",
+                )
+            return StudioError("billing", "You've used up the free tier quota for this model. Turn on billing for this key's project, or wait for the reset.")
+        if any(word in blob for word in ("prepay", "credits are depleted", "credit balance", "spending cap", "spend cap")):
+            return StudioError("billing", "Your Google credit has run out or hit its spending cap. Top it up in AI Studio.")
+        if "perday" in blob:
+            return StudioError("quota", "You've reached today's limit for this model. Try the other model, or wait until tomorrow.")
+        wait = re.search(r'"retrydelay": "(\d+)', blob)
+        when = "in about %s seconds" % wait.group(1) if wait else "in a minute"
+        return StudioError("rate", "Google is limiting how fast you can generate. Try again %s." % when)
+    if "billing" in blob and code in (400, 403):
+        return StudioError("billing", "Google needs billing turned on for this API key's project.")
+    if code == 403:
+        return StudioError("key", "This API key isn't allowed to use this model. Check its restrictions in AI Studio.")
+    if code == 404:
+        return StudioError("model", "This model isn't available to your API key.")
+    if code in TRANSIENT:
+        return StudioError("busy", "Google's image service is busy. Try again in a moment.")
+    return StudioError("request", "Google couldn't run this request: %s" % (detail[:300] or "no details given"))
+
+
+def _reason(value) -> str:
+    return getattr(value, "value", str(value or ""))
+
+
+def _refusal(response) -> StudioError:
+    feedback = getattr(response, "prompt_feedback", None)
+    if feedback and feedback.block_reason:
+        return StudioError("blocked", "Google's safety filter blocked this prompt. Reword it and try again.")
+    candidate = (response.candidates or [None])[0]
+    reason = _reason(candidate.finish_reason) if candidate else ""
+    if "RECITATION" in reason:
+        return StudioError("blocked", "The result was too close to existing work, so Google withheld it. Make the prompt more specific.")
+    if any(word in reason for word in ("SAFETY", "PROHIBITED", "BLOCKLIST", "SPII")):
+        return StudioError("blocked", "Google's safety filter withheld this image. Reword the prompt or change the reference.")
+    parts = (candidate.content.parts if candidate and candidate.content else None) or []
+    said = " ".join(p.text.strip() for p in parts if p.text and not p.thought)
+    if said:
+        return StudioError("empty", "The model replied with text and no image: “%s”" % said[:240])
+    return StudioError("empty", "The model returned no image. Try again, or describe the artwork in more detail.")
+
+
+def generate_image(key: str, model: str, prompt: str, aspect: str, size: str, references) -> tuple[bytes, str]:
+    """Create one image. `references` is a list of (bytes, mime type)."""
+    contents = [types.Part.from_bytes(data=data, mime_type=mime) for data, mime in references]
+    contents.append(types.Part.from_text(text=prompt))
+    config = build_config(aspect, size)
+    client = _client(key)
+
+    attempt = 0
+    while True:
+        try:
+            response = client.models.generate_content(model=model, contents=contents, config=config)
+            break
+        except Exception as exc:  # noqa: BLE001 - every failure is translated for the UI
+            problem = explain(exc)
+            if problem.kind not in ("busy", "rate") or attempt >= len(RETRY_DELAYS):
+                raise problem from exc
+            time.sleep(RETRY_DELAYS[attempt])
+            attempt += 1
+
+    for candidate in response.candidates or []:
+        for part in (candidate.content.parts if candidate.content else None) or []:
+            # Pro can return draft "thought" images; only the final one counts.
+            if part.inline_data and part.inline_data.data and not part.thought:
+                return part.inline_data.data, part.inline_data.mime_type or "image/png"
+    raise _refusal(response)
+
+
+def check_key(key: str, model: str) -> None:
+    """Free check that the key works and can see the model. Doesn't prove billing is active."""
+    client = _client(key)  # held in a variable: the SDK closes a client as soon as it's garbage collected
+    try:
+        client.models.get(model=model)
+    except Exception as exc:  # noqa: BLE001
+        raise explain(exc) from exc

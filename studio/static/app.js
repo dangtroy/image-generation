@@ -1,0 +1,514 @@
+const $ = (id) => document.getElementById(id);
+
+/* Build elements without ever treating prompts or file names as HTML. */
+function h(tag, props = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
+    else if (key === "class") el.className = value;
+    else if (key === "style") Object.assign(el.style, value);
+    else el.setAttribute(key, value === true ? "" : value);
+  }
+  el.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
+  return el;
+}
+
+const ICONS = {
+  plus: "M8 3v10M3 8h10", clock: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12M8 5v3.200l2 1.300",
+  bookmark: "M4 2.500h8v11L8 10.500l-4 3z", folder: "M2 4.500V12.500h12V5.500H8L6.500 3.500H2z",
+  sliders: "M2 5h7M12 5h2M2 11h2M7 11h7M10.500 3.500v3M5.500 9.500v3", close: "M4 4l8 8M12 4l-8 8",
+  download: "M8 2.500v8M4.800 7.500L8 10.700l3.200-3.200M3 13.500h10", redo: "M13 8a5 5 0 1 1-1.500-3.600L13 6M13 2.500V6H9.500",
+  image: "M2.500 3h11v10h-11zM2.500 11l3.500-3.500 3 3 1.500-1.500 3 3M10.500 6h.01", trash: "M3 4.500h10M6 4.500V3h4v1.500M4.500 4.500l.5 9h6l.5-9",
+  left: "M10 3L5 8l5 5", right: "M6 3l5 5-5 5", menu: "M2.500 4.500h11M2.500 8h11M2.500 11.500h11", edit: "M3 13l.6-2.800L10.800 3l2.200 2.200-7.200 7.200z",
+};
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 16 16"); svg.setAttribute("class", "i"); svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(svg.namespaceURI, "path");
+  path.setAttribute("d", ICONS[name]); svg.append(path);
+  return svg;
+}
+const iconBtn = (name, label, onclick, extra = {}) =>
+  h("button", { type: "button", class: "icon-btn", title: label, "aria-label": label, onclick, ...extra }, icon(name));
+
+async function api(path, options = {}) {
+  const init = { method: options.method || "GET" };
+  if (options.form) init.body = options.form;
+  else if (options.body !== undefined) { init.body = JSON.stringify(options.body); init.headers = { "Content-Type": "application/json" }; }
+  let reply;
+  try { reply = await fetch("/api" + path, init); }
+  catch { throw new Error("The studio isn't running. Open it again, then retry."); }
+  const data = await reply.json().catch(() => null);
+  if (!reply.ok) throw new Error(typeof data?.detail === "string" ? data.detail : "That didn't work. Check the settings and try again.");
+  return data;
+}
+
+/* ---------- state ---------- */
+let app = null;                       // server state: models, projects, defaults
+let view = { name: "recent" };        // recent | saved | project
+let images = [];
+let hasMore = false;
+let refs = [];
+let uploading = 0;
+let opts = null;                      // model, aspect, size, count
+let target = null;                    // project id new images go into
+let viewing = null;                   // image id open in the viewer
+const startedAt = new Map();
+
+const model = (id = opts.model) => app.models.find((m) => m.id === id);
+const modelName = (id) => model(id)?.name || id;
+const date = (iso, long) => new Date(iso).toLocaleString(undefined, long
+  ? { dateStyle: "medium", timeStyle: "short" } : { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+function toast(text, action) {
+  const box = $("toasts");
+  // A modal dialog covers everything else, so toasts move inside the open one.
+  (document.querySelector("dialog[open]") || document.body).append(box);
+  const item = h("div", { class: "toast" }, h("span", {}, text));
+  if (action) item.append(h("button", { type: "button", onclick: () => { item.remove(); action.run(); } }, action.label));
+  box.append(item);
+  setTimeout(() => item.remove(), action ? 9000 : 5000);
+}
+const guard = (fn) => async (...args) => { try { return await fn(...args); } catch (e) { toast(e.message); } };
+
+/* ---------- draft (survives a refresh) ---------- */
+function saveDraft() {
+  try { localStorage.setItem("draft", JSON.stringify({ prompt: $("prompt").value, refs, opts })); } catch { /* private mode */ }
+}
+function loadDraft() {
+  try { return JSON.parse(localStorage.getItem("draft")) || {}; } catch { return {}; }
+}
+
+/* ---------- sidebar ---------- */
+function navItem(iconName, label, isCurrent, onclick, count) {
+  return h("button", { type: "button", class: "nav-item", "aria-current": isCurrent ? "page" : null, onclick },
+    icon(iconName), h("span", {}, label), count ? h("small", {}, String(count)) : null);
+}
+function drawSidebar() {
+  $("nav-views").replaceChildren(
+    navItem("clock", "Recent generations", view.name === "recent", () => go({ name: "recent" })),
+    navItem("bookmark", "Saved artwork", view.name === "saved", () => go({ name: "saved" }), app.saved));
+  $("nav-projects").replaceChildren(...(app.projects.length
+    ? app.projects.map((p) => navItem("folder", p.name, view.name === "project" && view.id === p.id, () => go({ name: "project", id: p.id }), p.count))
+    : [h("p", {}, "Group artwork by drop or collection.")]));
+  $("key-notice").hidden = Boolean(app.key_source);
+  $("target").replaceChildren(h("option", { value: "" }, "No project"),
+    ...app.projects.map((p) => h("option", { value: p.id }, p.name)));
+  $("target").value = target ?? "";
+}
+async function refreshState() { app = await api("/state"); drawSidebar(); drawHead(); }
+function toggleMenu(open) {
+  $("sidebar").classList.toggle("open", open); $("scrim").hidden = !open; $("menu").setAttribute("aria-expanded", open);
+}
+const currentProject = () => app.projects.find((p) => p.id === view.id);
+
+function drawHead() {
+  const project = view.name === "project" ? currentProject() : null;
+  $("view-title").textContent = project?.name || (view.name === "saved" ? "Saved artwork" : "Recent generations");
+  $("view-actions").replaceChildren(...(project ? [
+    iconBtn("edit", "Rename project", () => nameDialog(project)),
+    iconBtn("trash", "Delete project", () => confirmDeleteProject(project)),
+  ] : []));
+}
+const go = guard(async (next) => {
+  toggleMenu(false);
+  view = next;
+  if (view.name === "project") target = view.id;
+  images = [];
+  drawSidebar(); drawHead();
+  await loadImages();
+  $("gallery").scrollTop = 0;
+});
+
+/* ---------- composer ---------- */
+function choice(name, value, checked, content, cls) {
+  return h("label", { class: cls }, h("input", { type: "radio", name, value, checked, "aria-label": name + " " + value }), ...content);
+}
+function ratioShape(ratio) {
+  const [w, x] = ratio === "auto" ? [1, 1] : ratio.split(":").map(Number);
+  const scale = Math.min(26 / w, 20 / x);
+  return h("i", {}, h("b", { style: { width: Math.max(4, w * scale) + "px", height: Math.max(4, x * scale) + "px" } }));
+}
+function drawOptions() {
+  const m = model();
+  if (opts.aspect !== "auto" && !m.ratios.includes(opts.aspect)) opts.aspect = "1:1";
+  if (!(opts.size in m.sizes)) opts.size = "1K";
+  // Keep keyboard focus on the choice that was just made.
+  const focused = document.activeElement?.closest?.(".choices") ? document.activeElement : null;
+  $("models").replaceChildren(...app.models.map((x) => choice("model", x.id, x.id === opts.model, [h("span", {}, x.name), h("small", {}, x.hint)])));
+  $("ratios").replaceChildren(...["auto", ...m.ratios].map((r) => choice("aspect", r, r === opts.aspect, [ratioShape(r), h("span", {}, r === "auto" ? "Auto" : r)], r === "auto" ? "auto" : null)));
+  // Plain object keys like "512" sort first, which is the order we want.
+  $("sizes").replaceChildren(...Object.keys(m.sizes).map((s) => choice("size", s, s === opts.size, [s === "512" ? "512px" : s])));
+  $("counts").replaceChildren(...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => choice("count", n, n === opts.count, [String(n)])));
+  if (focused) document.querySelector(`input[name="${focused.name}"]:checked`)?.focus();
+  drawGenerate();
+}
+function drawGenerate() {
+  const total = model().sizes[opts.size] * opts.count;
+  $("generate-label").textContent = uploading ? "Adding references" : `Generate ${opts.count} image${opts.count > 1 ? "s" : ""}`;
+  $("cost").textContent = `About $${total.toFixed(2)} on your Google account`;
+  $("generate").disabled = uploading > 0 || !$("prompt").value.trim() || !app.key_source;
+}
+function drawRefs() {
+  $("refs").replaceChildren(
+    ...refs.map((r) => h("div", { class: "ref" }, h("img", { src: r.url, alt: r.name, title: r.name }),
+      h("button", { type: "button", "aria-label": "Remove " + r.name, onclick: () => { refs = refs.filter((x) => x !== r); drawRefs(); } }, icon("close")))),
+    ...Array.from({ length: uploading }, () => h("div", { class: "ref loading" })));
+  $("add-refs").replaceChildren(icon("image"), refs.length ? `References ${refs.length}/${app.max_refs}` : "Add references");
+  drawGenerate(); saveDraft();
+}
+function attach(list) {
+  const fresh = list.filter((r) => !refs.some((x) => x.id === r.id));
+  const room = app.max_refs - refs.length;
+  refs.push(...fresh.slice(0, room));
+  if (fresh.length > room) toast(`You can use up to ${app.max_refs} reference images.`);
+  drawRefs();
+}
+const upload = guard(async (files) => {
+  files = [...files].filter((f) => f.type.startsWith("image/"));
+  if (!files.length) return toast("Reference files need to be images.");
+  const room = app.max_refs - refs.length;
+  if (files.length > room) toast(`You can use up to ${app.max_refs} reference images.`);
+  files = files.slice(0, room);
+  uploading += files.length; drawRefs();
+  const results = await Promise.all(files.map(async (file) => {
+    const form = new FormData(); form.append("files", file);
+    try { return await api("/refs", { method: "POST", form }); } catch (e) { toast(e.message); return []; }
+  }));
+  uploading -= files.length;
+  attach(results.flat());
+});
+function clearPrompt() {
+  const before = { text: $("prompt").value, refs };
+  if (!before.text && !refs.length) return;
+  $("prompt").value = ""; refs = []; drawRefs(); $("prompt").focus();
+  toast("Prompt cleared.", { label: "Undo", run: () => { $("prompt").value = before.text; refs = before.refs; drawRefs(); } });
+}
+function addStarted(list) {
+  list.forEach((i) => startedAt.set(i.id, Date.now()));
+  const shown = view.name === "recent" || (view.name === "project" && list[0].project_id === view.id);
+  if (shown) images = [...list, ...images];
+  drawGrid(); poll();
+  return shown;
+}
+const generate = guard(async () => {
+  if ($("generate").disabled) return;
+  $("generate").disabled = true;
+  try {
+    const list = await api("/generations", { method: "POST", body: { prompt: $("prompt").value, ...opts, refs: refs.map((r) => r.id), project_id: target } });
+    api("/settings/defaults", { method: "PUT", body: opts }).catch(() => {});
+    if (!addStarted(list)) await go(target ? { name: "project", id: target } : { name: "recent" });
+    if (matchMedia("(max-width: 760px)").matches) $("gallery").scrollIntoView({ behavior: "smooth" });
+    else $("gallery").scrollTop = 0;
+  } finally { drawGenerate(); }
+});
+
+/* ---------- gallery ---------- */
+const listPath = (before) => `/images?view=${view.name}` + (view.id ? `&project=${view.id}` : "") + (before ? `&before=${before}` : "");
+async function loadImages() {
+  const asked = view;
+  const data = await api(listPath());
+  if (asked !== view) return;           // switched away while loading
+  images = data.images; hasMore = data.more;
+  drawGrid(); poll();
+}
+function ratioOf(img) {
+  if (img.width) return img.width / img.height;
+  if (img.aspect === "auto") return 1;
+  const [w, x] = img.aspect.split(":").map(Number);
+  return w / x;
+}
+function tile(img) {
+  const frame = h("div", { class: "frame", style: { aspectRatio: String(ratioOf(img)) } });
+  if (img.status === "pending") {
+    frame.append(h("div", { class: "pending", "data-timer": img.id }, "Generating"));
+  } else if (img.status === "failed") {
+    const fix = { key: ["Open settings", openSettings], billing: ["Check billing", () => window.open("https://aistudio.google.com/api-keys", "_blank", "noopener")] }[img.error_kind];
+    frame.append(h("div", { class: "failed" }, h("p", {}, img.error),
+      h("div", {}, fix && h("button", { type: "button", class: "btn", onclick: fix[1] }, fix[0]),
+        h("button", { type: "button", class: "btn", onclick: () => retry(img) }, "Try again"),
+        h("button", { type: "button", class: "btn quiet", onclick: () => remove(img) }, "Dismiss"))));
+  } else {
+    frame.append(
+      h("button", { type: "button", class: "open", "aria-label": "Open image: " + img.prompt.slice(0, 100), onclick: () => openViewer(img.id) },
+        h("img", { src: img.thumb, alt: "", loading: "lazy" })),
+      img.saved && h("span", { class: "kept", title: "Saved" }, icon("bookmark")),
+      h("div", { class: "bar" },
+        iconBtn("bookmark", img.saved ? "Remove from saved" : "Save", () => toggleSaved(img), { "aria-pressed": String(img.saved) }),
+        iconBtn("image", "Use as reference", () => useAsReference(img)),
+        iconBtn("redo", "Regenerate", () => regenerate(img)),
+        iconBtn("download", "Download original", () => download(img)),
+        iconBtn("trash", "Delete", () => remove(img))));
+  }
+  return h("article", { class: "tile" }, frame,
+    h("div", { class: "cap" }, h("span", {}, modelName(img.model)), h("time", { datetime: img.created_at }, date(img.created_at))));
+}
+let columnCount = 0;
+function drawGrid() {
+  const grid = $("grid");
+  // Shortest-column masonry: newest stays top left, every image keeps its shape.
+  const width = grid.clientWidth || 800;
+  columnCount = Math.max(width < 420 ? 1 : 2, Math.min(6, Math.round(width / 290)));
+  const columns = Array.from({ length: columnCount }, () => ({ el: h("div", { class: "col" }), height: 0 }));
+  for (const img of images) {
+    const shortest = columns.reduce((a, b) => (b.height < a.height - 0.001 ? b : a));
+    shortest.el.append(tile(img));
+    shortest.height += 1 / ratioOf(img) + 0.15;
+  }
+  grid.replaceChildren(...columns.map((c) => c.el));
+  $("more").hidden = !hasMore;
+  $("empty").hidden = images.length > 0;
+  if (!images.length) {
+    const [title, text] = {
+      recent: ["Nothing here yet", "Write a prompt and generate. Every image you make shows up here and stays on this computer."],
+      saved: ["No saved artwork", "Save the images worth keeping and they'll collect here."],
+      project: ["This project is empty", "New images go here while the project is open. You can also move existing ones in from the image viewer."],
+    }[view.name];
+    $("empty").replaceChildren(h("h2", {}, title), h("p", {}, text));
+  }
+  tick();
+}
+function tick() {
+  for (const el of document.querySelectorAll("[data-timer]")) {
+    const img = images.find((i) => i.id === Number(el.dataset.timer));
+    if (!img) continue;
+    const from = startedAt.get(img.id) || Date.parse(img.created_at);
+    el.textContent = `Generating, ${Math.max(0, Math.round((Date.now() - from) / 1000))}s`;
+  }
+}
+setInterval(tick, 1000);
+
+let polling = false;
+async function poll() {
+  if (polling) return;
+  polling = true;
+  try {
+    for (;;) {
+      const ids = images.filter((i) => i.status === "pending").map((i) => i.id);
+      if (!ids.length) break;
+      await new Promise((r) => setTimeout(r, 1200));
+      let fresh;
+      try { fresh = await api("/images/status?ids=" + ids.join(",")); } catch { continue; }
+      const finished = fresh.filter((i) => i.status !== "pending");
+      if (finished.length) {
+        finished.forEach(replaceImage);
+        drawGrid();
+        await refreshState().catch(() => {});
+      }
+    }
+  } finally { polling = false; }
+}
+function replaceImage(img) {
+  const at = images.findIndex((i) => i.id === img.id);
+  if (at >= 0) images[at] = img;
+}
+
+/* ---------- image actions ---------- */
+const toggleSaved = guard(async (img) => {
+  const fresh = await api("/images/" + img.id, { method: "PATCH", body: { saved: !img.saved } });
+  replaceImage(fresh);
+  if (view.name === "saved" && !fresh.saved && viewing === null) images = images.filter((i) => i.id !== img.id);
+  drawGrid(); await refreshState();
+  if (viewing === img.id) drawViewer();
+});
+const useAsReference = guard(async (img) => {
+  const ref = await api(`/images/${img.id}/reference`, { method: "POST" });
+  if ($("viewer").open) $("viewer").close();
+  attach([ref]);
+  $("prompt").focus();
+  toast("Added as a reference. Describe what to change.");
+});
+const regenerate = guard(async (img) => {
+  const list = await api(`/images/${img.id}/regenerate`, { method: "POST" });
+  if ($("viewer").open) $("viewer").close();
+  if (!addStarted(list)) toast("Regenerating. The new image will be in Recent generations.");
+  else $("gallery").scrollTop = 0;
+});
+const retry = guard(async (img) => {
+  const list = await api(`/images/${img.id}/regenerate`, { method: "POST" });
+  await api("/images/" + img.id, { method: "DELETE" });
+  images = images.filter((i) => i.id !== img.id);
+  addStarted(list);
+});
+function download(img) { h("a", { href: `/api/images/${img.id}/download`, download: "" }).click(); }
+const remove = guard(async (img) => {
+  await api("/images/" + img.id, { method: "DELETE" });
+  const at = images.findIndex((i) => i.id === img.id);
+  images = images.filter((i) => i.id !== img.id);
+  if (viewing === img.id) {
+    const near = images.slice(at).concat(images.slice(0, at).reverse()).find((i) => i.status === "done");
+    if (near) { viewing = near.id; drawViewer(); } else $("viewer").close();
+  }
+  drawGrid(); await refreshState();
+  if (img.status !== "done") return;
+  toast("Image deleted.", { label: "Undo", run: guard(async () => {
+    await api(`/images/${img.id}/restore`, { method: "POST" });
+    await loadImages(); await refreshState();
+  }) });
+});
+const moveTo = guard(async (img, id) => {
+  replaceImage(await api("/images/" + img.id, { method: "PATCH", body: { project_id: id } }));
+  await refreshState();
+  toast(id ? `Moved to ${app.projects.find((p) => p.id === id).name}.` : "Removed from project.");
+});
+function reusePrompt(img) {
+  $("prompt").value = img.prompt; refs = [...img.refs];
+  opts = { model: img.model, aspect: img.aspect, size: img.size, count: opts.count };
+  $("viewer").close(); drawOptions(); drawRefs(); $("prompt").focus();
+}
+
+/* ---------- viewer ---------- */
+const viewable = () => images.filter((i) => i.status === "done");
+function openViewer(id) { viewing = id; drawViewer(); if (!$("viewer").open) $("viewer").showModal(); }
+function step(by) {
+  const list = viewable(), next = list[list.findIndex((i) => i.id === viewing) + by];
+  if (next) { viewing = next.id; drawViewer(); }
+}
+function drawViewer() {
+  const list = viewable(), at = list.findIndex((i) => i.id === viewing), img = list[at];
+  if (!img) return $("viewer").close();
+  const canvas = h("div", { class: "canvas" });
+  canvas.append(h("img", { src: img.url, alt: img.prompt.slice(0, 200), title: "Click to switch between fit and full size", onclick: () => canvas.classList.toggle("full") }));
+  $("stage").replaceChildren(canvas);
+  if (at > 0) $("stage").append(iconBtn("left", "Previous image", () => step(-1), { class: "icon-btn step prev" }));
+  if (at < list.length - 1) $("stage").append(iconBtn("right", "Next image", () => step(1), { class: "icon-btn step next" }));
+
+  const facts = [["Model", modelName(img.model)], ["Created", date(img.created_at, true)], ["Pixels", `${img.width} × ${img.height}`],
+    ["Aspect ratio", img.aspect === "auto" ? "Auto" : img.aspect], ["Resolution", img.size === "512" ? "512px" : img.size]];
+  const button = (name, label, run, cls = "") => h("button", { type: "button", class: "btn " + cls, onclick: run }, name && icon(name), label);
+  const project = h("select", { id: "move", onchange: (e) => moveTo(img, Number(e.target.value) || null) },
+    h("option", { value: "" }, "No project"), ...app.projects.map((p) => h("option", { value: p.id }, p.name)));
+  project.value = img.project_id ?? "";
+  $("details").replaceChildren(
+    h("div", { class: "details-head" }, h("span", {}, `${at + 1} of ${list.length}${hasMore ? "+" : ""}`), iconBtn("close", "Close", () => $("viewer").close())),
+    h("p", { class: "prompt" }, img.prompt),
+    img.refs.length ? h("div", { class: "refs" }, img.refs.map((r) => h("img", { src: r.url, alt: "Reference: " + r.name, title: r.name }))) : "",
+    h("dl", {}, facts.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
+    h("div", { class: "actions" },
+      button("image", "Use as reference", () => useAsReference(img), "primary wide"),
+      button("download", "Download", () => download(img)), button("bookmark", img.saved ? "Unsave" : "Save", () => toggleSaved(img)),
+      button("redo", "Regenerate", () => regenerate(img)), button("edit", "Reuse prompt", () => reusePrompt(img)),
+      button("trash", "Delete image", () => remove(img), "quiet danger wide")),
+    h("div", { class: "field" }, h("label", { for: "move" }, "Project"), project));
+}
+$("viewer").addEventListener("close", () => { viewing = null; document.body.append($("toasts")); if (view.name === "saved") loadImages().catch(() => {}); });
+$("viewer").addEventListener("keydown", (e) => {
+  if (e.target.matches("select")) return;
+  if (e.key === "ArrowLeft") step(-1);
+  if (e.key === "ArrowRight") step(1);
+});
+
+/* ---------- dialogs ---------- */
+function sheet(title, ...content) {
+  $("sheet").replaceChildren(h("div", { class: "sheet-head" }, h("h2", {}, title), iconBtn("close", "Close", () => $("sheet").close())), ...content);
+  $("sheet").setAttribute("aria-label", title);
+  if (!$("sheet").open) $("sheet").showModal();
+}
+$("sheet").addEventListener("close", () => document.body.append($("toasts")));
+function nameDialog(project) {
+  const input = h("input", { class: "input", id: "project-name", maxlength: 80, required: true, autocomplete: "off", value: project?.name || "", placeholder: "Summer drop, tee graphics" });
+  sheet(project ? "Rename project" : "New project", h("form", { class: "field", onsubmit: guard(async (e) => {
+    e.preventDefault();
+    if (!input.value.trim()) return;
+    if (project) { await api("/projects/" + project.id, { method: "PATCH", body: { name: input.value } }); await refreshState(); }
+    else { const made = await api("/projects", { method: "POST", body: { name: input.value } }); await refreshState(); await go({ name: "project", id: made.id }); }
+    $("sheet").close();
+  }) }, h("label", { for: "project-name" }, "Name"), input,
+    h("div", { class: "row end" }, h("button", { type: "submit", class: "btn primary" }, project ? "Rename" : "Create project"))));
+  input.focus(); input.select();
+}
+function confirmDeleteProject(project) {
+  sheet(`Delete “${project.name}”?`, h("p", {}, "The images stay in Recent generations. Only the project is removed."),
+    h("div", { class: "row end" }, h("button", { type: "button", class: "btn", onclick: () => $("sheet").close() }, "Keep project"),
+      h("button", { type: "button", class: "btn danger", onclick: guard(async () => {
+        await api("/projects/" + project.id, { method: "DELETE" });
+        if (target === project.id) target = null;
+        $("sheet").close(); await refreshState(); await go({ name: "recent" });
+      }) }, "Delete project")));
+}
+function openSettings() {
+  const input = h("input", { class: "input", id: "key", type: "password", autocomplete: "off", spellcheck: "false", placeholder: "Paste a key from Google AI Studio" });
+  const status = h("p", { class: "state", role: "status" });
+  const say = (text, good) => { status.textContent = text; status.className = "state " + (good === undefined ? "" : good ? "good" : "bad"); };
+  const where = { ".env": "Using the key in your project's .env file.", settings: "Using a key you added here.", environment: "Using a key from your computer's environment variables." };
+  const external = (url, text) => h("a", { href: url, target: "_blank", rel: "noopener" }, text);
+  sheet("Settings",
+    h("section", {}, h("h3", {}, "Google API key"), h("p", {}, app.key_source ? where[app.key_source] : "No key found yet. "),
+      h("form", { onsubmit: async (e) => {
+        e.preventDefault();
+        if (!input.value.trim()) return;
+        say("Checking the key with Google");
+        try { await api("/settings/key", { method: "PUT", body: { key: input.value } }); await refreshState(); drawGenerate(); openSettings(); toast("Key saved."); }
+        catch (err) { say(err.message, false); }
+      } }, h("label", { class: "sr", for: "key" }, "API key"),
+        h("div", { class: "row" }, input, h("button", { type: "submit", class: "btn" }, app.key_source ? "Replace" : "Save key"))),
+      h("div", { class: "row" },
+        app.key_source && h("button", { type: "button", class: "btn", onclick: async () => {
+          say("Checking with Google");
+          try { const r = await api("/settings/check", { method: "POST" }); say(r.message, r.ok); } catch (err) { say(err.message, false); }
+        } }, "Check connection"),
+        app.key_source === "settings" && h("button", { type: "button", class: "btn quiet", onclick: guard(async () => { await api("/settings/key", { method: "DELETE" }); await refreshState(); drawGenerate(); openSettings(); }) }, "Remove this key")),
+      status),
+    h("section", {}, h("h3", {}, "Billing"), h("p", {}, "Image models have no free quota, so the key's Google project needs billing. ",
+      external("https://aistudio.google.com/api-keys", "Check your key's billing tier"), ".")),
+    h("section", {}, h("h3", {}, "Your files"), h("p", {}, "Original images are kept on this computer in:", h("code", {}, app.library))));
+}
+
+/* ---------- wiring ---------- */
+$("menu").append(icon("menu"));
+$("new-project").append(icon("plus"), h("span", {}, "New project"));
+$("open-settings").append(icon("sliders"), h("span", {}, "Settings"));
+$("menu").onclick = () => toggleMenu(true);
+$("scrim").onclick = () => toggleMenu(false);
+$("new-project").onclick = () => { toggleMenu(false); nameDialog(); };
+$("open-settings").onclick = () => { toggleMenu(false); openSettings(); };
+$("notice-settings").onclick = openSettings;
+$("shortcut").textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘↵" : "Ctrl ↵";
+$("prompt").addEventListener("input", () => { drawGenerate(); saveDraft(); });
+$("clear").onclick = clearPrompt;
+$("add-refs").onclick = () => $("file").click();
+$("file").onchange = (e) => { upload(e.target.files); e.target.value = ""; };
+$("target").onchange = (e) => { target = Number(e.target.value) || null; };
+$("composer").addEventListener("submit", (e) => { e.preventDefault(); generate(); });
+$("composer").addEventListener("change", (e) => {
+  const { name, value } = e.target;
+  if (!["model", "aspect", "size", "count"].includes(name)) return;
+  opts[name] = name === "count" ? Number(value) : value;
+  drawOptions(); saveDraft();
+});
+document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !document.querySelector("dialog[open]")) { e.preventDefault(); generate(); }
+  if (e.key === "Escape") toggleMenu(false);
+});
+$("prompt").addEventListener("paste", (e) => {
+  const files = [...e.clipboardData.files];
+  if (files.length) { e.preventDefault(); upload(files); }
+});
+const hasFiles = (e) => e.dataTransfer?.types.includes("Files");
+addEventListener("dragover", (e) => { if (hasFiles(e)) { e.preventDefault(); $("dropzone").classList.add("dragging"); } });
+addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("dropzone").classList.remove("dragging"); });
+addEventListener("drop", (e) => { $("dropzone").classList.remove("dragging"); if (hasFiles(e)) { e.preventDefault(); upload(e.dataTransfer.files); } });
+$("more").onclick = guard(async () => {
+  const asked = view, data = await api(listPath(images.at(-1).id));
+  if (asked !== view) return;
+  images.push(...data.images); hasMore = data.more; drawGrid();
+});
+new ResizeObserver(() => {
+  const width = $("grid").clientWidth;
+  const next = Math.max(width < 420 ? 1 : 2, Math.min(6, Math.round(width / 290)));
+  if (columnCount && width && next !== columnCount) drawGrid();
+}).observe($("gallery"));
+
+(async () => {
+  try {
+    app = await api("/state");
+    const draft = loadDraft();
+    opts = { ...app.defaults, ...(draft.opts || {}) };
+    if (!model()) opts = { ...app.defaults };
+    refs = draft.refs || [];
+    $("prompt").value = draft.prompt || "";
+    drawSidebar(); drawHead(); drawOptions(); drawRefs();
+    await loadImages();
+  } catch (e) { toast(e.message); }
+})();

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>REMIGE Studio</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="icon-btn" id="menu" aria-label="Open menu" aria-expanded="false" aria-controls="sidebar"></button>
+  <img src="logo.svg" alt="REMIGE" height="12">
+</header>
+<div class="scrim" id="scrim" hidden></div>
+
+<nav class="sidebar" id="sidebar" aria-label="Library">
+  <img class="logo" src="logo.svg" alt="REMIGE" width="108" height="15">
+  <button class="nav-item" id="new-project"></button>
+  <div class="nav-group" id="nav-views"></div>
+  <div class="nav-projects">
+    <h2>Projects</h2>
+    <div id="nav-projects"></div>
+  </div>
+  <button class="nav-item" id="open-settings"></button>
+</nav>
+
+<form class="composer" id="composer" aria-label="Create artwork">
+  <div class="composer-scroll">
+    <div class="notice" id="key-notice" hidden>
+      <p>Add your Google API key to start generating.</p>
+      <button type="button" class="btn" id="notice-settings">Open settings</button>
+    </div>
+
+    <div class="prompt-box" id="dropzone">
+      <label class="sr" for="prompt">Prompt</label>
+      <textarea id="prompt" rows="4" maxlength="20000" placeholder="Describe the artwork. Subject, style, colors, and where it sits on the garment."></textarea>
+      <div class="refs" id="refs"></div>
+      <div class="prompt-tools">
+        <button type="button" class="btn quiet" id="add-refs"></button>
+        <button type="button" class="btn quiet" id="clear">Clear</button>
+      </div>
+      <input type="file" id="file" accept="image/*" multiple hidden>
+      <div class="drop-hint">Drop to add as reference</div>
+    </div>
+
+    <fieldset><legend>Model</legend><div class="choices models" id="models"></div></fieldset>
+    <fieldset><legend>Aspect ratio</legend><div class="choices ratios" id="ratios"></div></fieldset>
+    <fieldset><legend>Resolution</legend><div class="choices segments" id="sizes"></div></fieldset>
+    <fieldset><legend>Variations</legend><div class="choices segments" id="counts"></div></fieldset>
+    <div class="field"><label for="target">Save to</label><select id="target"></select></div>
+  </div>
+  <div class="composer-foot">
+    <button type="submit" class="btn primary" id="generate"><span id="generate-label">Generate</span><kbd id="shortcut"></kbd></button>
+    <p id="cost"></p>
+  </div>
+</form>
+
+<main class="gallery" id="gallery" tabindex="-1">
+  <header class="gallery-head">
+    <h1 id="view-title">Recent generations</h1>
+    <div class="view-actions" id="view-actions"></div>
+  </header>
+  <div class="grid" id="grid"></div>
+  <div class="empty" id="empty" hidden></div>
+  <button class="btn more" id="more" hidden>Show older</button>
+</main>
+
+<dialog class="viewer" id="viewer" aria-label="Image viewer">
+  <div class="stage" id="stage"></div>
+  <aside class="details" id="details"></aside>
+</dialog>
+<dialog class="sheet" id="sheet"></dialog>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<script src="app.js" type="module"></script>
+</body>
+</html>

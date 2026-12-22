@@ -1,0 +1,199 @@
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+HOME = Path(tempfile.mkdtemp())
+os.environ["REMIGE_STUDIO_HOME"] = str(HOME)
+for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+    os.environ.pop(name, None)
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
+sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parent.parent)]
+
+import fake_gemini  # noqa: E402
+
+server = fake_gemini.serve()
+os.environ["GOOGLE_GEMINI_BASE_URL"] = "http://127.0.0.1:%d" % server.server_address[1]
+
+from fastapi.testclient import TestClient  # noqa: E402
+from PIL import Image  # noqa: E402
+
+from studio import config, db  # noqa: E402
+from studio.app import app  # noqa: E402
+
+SECRET = "AIzaTestSecret123"
+client = TestClient(app, base_url="http://localhost:4747")
+
+
+@pytest.fixture(autouse=True)
+def fresh():
+    (HOME / ".env").write_text("GEMINI_API_KEY=%s\n" % SECRET)
+    config.save_key(None)
+    fake_gemini.requests.clear()
+
+
+def generate(prompt="feather crest", **extra):
+    body = {"prompt": prompt, "model": "gemini-3.1-flash-image", "aspect": "4:5", "size": "2K", "count": 1, **extra}
+    reply = client.post("/api/generations", json=body)
+    assert reply.status_code == 200, reply.text
+    return finish(reply.json())
+
+
+def finish(images):
+    ids = ",".join(str(i["id"]) for i in images)
+    for _ in range(200):
+        now = client.get("/api/images/status?ids=" + ids).json()
+        if all(i["status"] != "pending" for i in now):
+            return now
+        time.sleep(0.05)
+    raise AssertionError("still pending")
+
+
+def png(size=(40, 30), fmt="PNG"):
+    out = io.BytesIO()
+    Image.effect_noise(size, 60).convert("RGB").save(out, fmt)
+    return out.getvalue()
+
+
+def upload(data, name="ref.png"):
+    return client.post("/api/refs", files=[("files", (name, data, "image/png"))])
+
+
+def test_text_to_image_sends_ratio_and_resolution():
+    images = generate(count=3)
+    assert [i["status"] for i in images] == ["done"] * 3
+    assert len(fake_gemini.requests) == 3
+    sent = fake_gemini.requests[0]
+    assert "gemini-3.1-flash-image" in sent["path"] and sent["key"] == SECRET
+    assert sent["body"]["generationConfig"]["imageConfig"] == {"aspectRatio": "4:5", "imageSize": "2K"}
+    assert client.get(images[0]["thumb"]).status_code == 200
+
+
+def test_auto_ratio_is_left_to_the_model():
+    generate(aspect="auto")
+    assert fake_gemini.requests[0]["body"]["generationConfig"]["imageConfig"] == {"imageSize": "2K"}
+
+
+def test_editing_with_several_references_and_regenerate():
+    refs = [upload(png()).json()[0]["id"], upload(png(fmt="GIF"), "b.gif").json()[0]["id"]]
+    image = generate(refs=refs)[0]
+    parts = fake_gemini.requests[0]["body"]["contents"][0]["parts"]
+    assert len(parts) == 3 and parts[-1]["text"] == "feather crest"
+    assert {p["inlineData"]["mimeType"] for p in parts[:2]} == {"image/png"}
+    again = finish(client.post("/api/images/%d/regenerate" % image["id"]).json())[0]
+    assert again["id"] != image["id"] and [r["id"] for r in again["refs"]] == refs
+
+
+def test_result_can_be_reference_and_download_is_original():
+    image = generate()[0]
+    ref = client.post("/api/images/%d/reference" % image["id"]).json()
+    assert generate(refs=[ref["id"]])[0]["status"] == "done"
+    reply = client.get("/api/images/%d/download" % image["id"])
+    assert "attachment" in reply.headers["content-disposition"]
+    assert reply.content == next(config.IMAGES.glob("remige-%05d.*" % image["id"])).read_bytes()
+
+
+def test_large_reference_is_scaled_before_sending():
+    data = png((3600, 3600))
+    assert len(data) > 6 * 1024 * 1024
+    generate(refs=[upload(data).json()[0]["id"]])
+    sent = fake_gemini.requests[0]["body"]["contents"][0]["parts"][0]["inlineData"]
+    assert sent["mimeType"] == "image/jpeg"
+
+
+def test_bad_upload():
+    assert upload(b"not an image").status_code == 400
+
+
+@pytest.mark.parametrize("prompt,kind,phrase", [
+    ("freetier", "billing", "same Google project as your credit"),
+    ("blocked", "blocked", "safety filter"),
+    ("textonly", "empty", "Which bird?"),
+])
+def test_failures_explain_themselves(prompt, kind, phrase):
+    image = generate(prompt)[0]
+    assert image["status"] == "failed" and image["error_kind"] == kind and phrase in image["error"]
+    assert len(fake_gemini.requests) == 1
+
+
+def test_options_are_validated():
+    base = {"prompt": "x", "model": "gemini-3-pro-image", "aspect": "1:1", "size": "1K", "count": 1}
+    for change in ({"size": "512"}, {"aspect": "8:1"}, {"model": "nope"}, {"prompt": "  "}):
+        assert client.post("/api/generations", json={**base, **change}).status_code == 400
+    assert client.post("/api/generations", json={**base, "count": 9}).status_code == 422
+    assert not fake_gemini.requests
+
+
+def test_save_delete_restore_and_purge():
+    image = generate()[0]
+    path = "/api/images/%d" % image["id"]
+    assert client.patch(path, json={"saved": True}).json()["saved"]
+    assert image["id"] in [i["id"] for i in client.get("/api/images?view=saved").json()["images"]]
+    client.delete(path)
+    assert client.post(path + "/regenerate").status_code == 404
+    assert client.post(path + "/restore").json()["saved"]
+    client.delete(path)
+    db.init()
+    assert not list(config.IMAGES.glob("remige-%05d.*" % image["id"]))
+
+
+def test_projects():
+    project = client.post("/api/projects", json={"name": "Drop 01"}).json()["id"]
+    image = generate(project_id=project)[0]
+    assert len(client.get("/api/images?view=project&project=%d" % project).json()["images"]) == 1
+    client.delete("/api/projects/%d" % project)
+    kept = client.get("/api/images/status?ids=%d" % image["id"]).json()[0]
+    assert kept["project_id"] is None and kept["status"] == "done"
+
+
+def test_paging():
+    generate(count=5)
+    first = client.get("/api/images?limit=2").json()
+    second = client.get("/api/images?limit=2&before=%d" % first["images"][-1]["id"]).json()
+    assert first["more"] and second["images"][0]["id"] < first["images"][-1]["id"]
+
+
+def test_interrupted_jobs_are_marked_on_restart():
+    image = generate()[0]
+    with db.connect() as conn:
+        conn.execute("UPDATE images SET status='pending' WHERE id=?", (image["id"],))
+    db.init()
+    assert client.get("/api/images/status?ids=%d" % image["id"]).json()[0]["error_kind"] == "interrupted"
+
+
+def test_key_never_reaches_the_browser_and_env_is_untouched():
+    before = (HOME / ".env").read_bytes()
+    assert client.put("/api/settings/key", json={"key": "AIzaOther"}).json() == {"key_source": "settings"}
+    assert "AIzaOther" not in client.get("/api/state").text and SECRET not in client.get("/api/state").text
+    assert oct(config.SETTINGS_FILE.stat().st_mode & 0o777) == "0o600"
+    assert (HOME / ".env").read_bytes() == before
+    assert client.delete("/api/settings/key").json() == {"key_source": ".env"}
+    for path in ("/.env", "/files/images/../../settings.json", "/files/images/%2e%2e/settings.json", "/%2e%2e/%2e%2e/.env"):
+        assert client.get(path).status_code == 404
+
+
+def test_bad_key_is_refused_and_missing_key_is_reported():
+    assert client.put("/api/settings/key", json={"key": "BAD"}).status_code == 400
+    assert config.find_key()[1] == ".env"
+    (HOME / ".env").write_text("GEMINI_API_KEY=your_api_key_here\n")
+    assert client.get("/api/state").json()["key_source"] is None
+    assert client.post("/api/settings/check").json()["ok"] is False
+
+
+@pytest.mark.parametrize("line", [
+    "GEMINI_API_KEY=abc", "export GEMINI_API_KEY='abc'", '\ufeffGEMINI_API_KEY = "abc" # mine', "GOOGLE_API_KEY=abc # mine",
+])
+def test_env_formats(line):
+    (HOME / ".env").write_text("# c\n" + line if not line.startswith("\ufeff") else line, encoding="utf-8")
+    assert config.find_key() == ("abc", ".env")
+
+
+def test_other_websites_are_refused():
+    assert client.get("/api/state", headers={"host": "evil.example"}).status_code == 403
+    assert client.post("/api/projects", json={"name": "x"}, headers={"origin": "https://evil.example"}).status_code == 403
