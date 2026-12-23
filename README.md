@@ -24,6 +24,12 @@ After that, double-click **REMIGE Studio.command** to start. Close its window to
 
 Set **Artwork for** to Dark tee or Light tee. That switches to Nano Banana Pro, 4:5 and 4K, and asks for isolated artwork on a flat background. Then open the image and choose **Print file** for a transparent, 300 DPI PNG at real print size.
 
+## Lifestyle photos
+
+Open **Lifestyle**, add photos of the product, tick the shots you want and generate. You can also open any artwork and choose **Shoot in Lifestyle**. Flat artwork is shown printed on the back of a washed-black tee.
+
+The shot list, light and photo rules follow the REMIGE brand book and live in `studio/lifestyle.py`. Every photo is finished with Grade 01 on your computer. Google's own file is kept too, under **Ungraded copy**. To use your exact grade file, put `REMIGE Grade 01.cube` in the `library` folder.
+
 ## Where things live
 
 | | |

@@ -332,3 +332,83 @@ def test_wording_is_off_unless_asked_for(prompt, mode, expected):
     from studio import gemini
     for tee in (None, "dark"):
         assert expected in gemini.compose(prompt, tee, mode).split("\n\n")[-1]
+
+
+FLASH = "gemini-3.1-flash-image"
+
+
+def shoot(**extra):
+    body = {"scenes": ["courtside"], "light": "flash", "model": FLASH, "aspect": "4:5", "size": "1K", "count": 1, **extra}
+    reply = client.post("/api/shoots", json=body)
+    assert reply.status_code == 200, reply.text
+    return finish(reply.json())
+
+
+def test_shoot_makes_every_shot_and_lists_only_lifestyle():
+    art = generate()[0]
+    product = upload(png(), "tee.png").json()[0]["id"]
+    photos = shoot(scenes=["courtside", "food"], count=2, refs=[product], direction="rainy night")
+    assert sorted(p["scene"] for p in photos) == ["courtside", "courtside", "food", "food"]
+    listed = [i["id"] for i in client.get("/api/images?view=lifestyle").json()["images"]]
+    assert listed[:4] == sorted((p["id"] for p in photos), reverse=True) and art["id"] not in listed
+    texts = [sent_parts(n)[-1]["text"] for n in range(1, 5)]
+    assert all("garment in image 1" in t and "Also: rainy night" in t for t in texts)
+    assert all("must contain no text" not in t and "already printed on the garment" in t for t in texts)
+    assert sum("restaurant" in t for t in texts) == 2
+
+
+@pytest.mark.parametrize("bad", [{"scenes": []}, {"scenes": ["moon"]}, {"light": "disco"}, {"count": 5}, {"size": "9K"}])
+def test_shoot_rejects_bad_choices(bad):
+    body = {"scenes": ["grip"], "light": "flash", "model": FLASH, "aspect": "4:5", "size": "1K", "count": 1, **bad}
+    assert client.post("/api/shoots", json=body).status_code in (400, 422)
+    assert not fake_gemini.requests
+
+
+def test_photo_is_graded_and_the_original_is_kept():
+    photo = shoot()[0]
+    path = "/api/images/%d/download" % photo["id"]
+    graded, original = client.get(path), client.get(path + "?ungraded=true")
+    assert graded.headers["content-type"] == "image/jpeg" and original.headers["content-type"] == "image/png"
+    assert Image.open(io.BytesIO(graded.content)).size == Image.open(io.BytesIO(original.content)).size
+    assert "no graphic and no logo" in sent_parts()[-1]["text"]
+
+
+def test_follow_ups_use_the_ungraded_photo_and_resend_the_product():
+    import base64
+    product = upload(png(), "tee.png").json()[0]["id"]
+    photo = shoot(refs=[product])[0]
+    original = client.get("/api/images/%d/download?ungraded=true" % photo["id"]).content
+    body = {"mode": "change", "prompt": "crop closer", "count": 1, "model": FLASH, "size": "1K", "style_id": None}
+    first = finish(client.post("/api/images/%d/iterate" % photo["id"], json=body).json())[0]
+    assert first["scene"] == "courtside" and len(sent_parts(1)) == 3
+    sent = sent_parts(1)[0]["inlineData"]["data"].replace("-", "+").replace("_", "/")  # SDKs use the URL-safe alphabet
+    assert base64.b64decode(sent) == original
+    text = sent_parts(1)[-1]["text"]
+    assert "Change: crop closer" in text and "garment in image 2" in text
+    finish(client.post("/api/images/%d/iterate" % first["id"], json={**body, "mode": "similar", "prompt": ""}).json())
+    assert len(sent_parts(2)) == 3 and "different frame" in sent_parts(2)[-1]["text"]
+    again = finish(client.post("/api/images/%d/regenerate" % photo["id"]).json())[0]
+    assert again["scene"] == "courtside" and again["light"] == "flash"
+
+
+def test_grade_matches_the_brand_book(monkeypatch):
+    from studio import lifestyle
+    monkeypatch.setattr(lifestyle, "GRAIN", 0)
+
+    def grade(*rgb):
+        return lifestyle.finish(Image.new("RGB", (64, 64), rgb)).getpixel((9, 9))
+
+    def spread(rgb):
+        return max(rgb) - min(rgb)
+    black, white = grade(0, 0, 0), grade(255, 255, 255)
+    assert min(black) > 8 and black[2] > black[0]          # lifted and slightly cool
+    assert 235 < max(white) < 255 and white[0] > white[2]  # soft and slightly warm
+    assert spread(grade(180, 40, 40)) > 0.8 * 140           # reds stay
+    assert spread(grade(40, 60, 180)) < 0.8 * 140           # everything else calms down
+    lifestyle.CUBE.write_text("LUT_3D_SIZE 2\n" + "\n".join("0.5 0.5 0.5" for _ in range(8)))
+    try:
+        assert grade(255, 0, 0) == (128, 128, 128)
+        lifestyle.CUBE.write_text("not a lut")
+        assert grade(0, 0, 0) == black
+    finally:
+        lifestyle.CUBE.unlink()

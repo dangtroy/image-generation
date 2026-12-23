@@ -51,13 +51,17 @@ NO_TEXT = re.compile(r"\b(?:no|without|remove|drop|delete|avoid|never)\b[^.,;\n]
 WANTS_TEXT = re.compile(r"\b(?:text|words?|wording|letters|lettering|typography|slogan|says|saying|reads|monogram|numerals?|jersey number)\b", re.I)
 
 
+def wording(prompt: str) -> str:
+    """The quoted words a prompt asks for, ready to list, or nothing."""
+    allowed = prompt if QUOTED.search(NO_TEXT.sub("", prompt)) else ""
+    return ", ".join('"%s"' % (a or b) for a, b in QUOTED.findall(allowed))
+
+
 def text_rule(prompt: str, mode=None) -> str:
     """Image models love inventing words, so wording is off unless the prompt asks for it."""
-    allowed = prompt if QUOTED.search(NO_TEXT.sub("", prompt)) else ""
-    quoted = [a or b for a, b in QUOTED.findall(allowed)]
+    quoted = wording(prompt)
     if quoted:
-        return "The only wording allowed is exactly: %s. Spell it exactly. Add no other text, letters or numbers." % (
-            ", ".join('"%s"' % q for q in quoted))
+        return "The only wording allowed is exactly: %s. Spell it exactly. Add no other text, letters or numbers." % quoted
     if WANTS_TEXT.search(NO_TEXT.sub("", prompt)):
         return "Include only the wording described above. Add no other text, letters or numbers."
     if mode == "change":

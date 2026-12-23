@@ -48,12 +48,14 @@
       <div class="drop-hint">Drop to add as reference</div>
     </div>
 
-    <div class="field"><label for="style">Style</label><select id="style"></select></div>
-    <fieldset><legend>Artwork for</legend><div class="choices segments" id="tees"></div><p class="hint" id="tee-hint" hidden>Isolated artwork at 4K, ready to export as a transparent 300 DPI print file.</p></fieldset>
+    <fieldset data-for="photo"><legend>Shots</legend><div class="shots" id="shots"></div></fieldset>
+    <fieldset data-for="photo"><legend>Light</legend><div class="choices segments" id="lights"></div></fieldset>
+    <div class="field" data-for="art"><label for="style">Style</label><select id="style"></select></div>
+    <fieldset data-for="art"><legend>Artwork for</legend><div class="choices segments" id="tees"></div><p class="hint" id="tee-hint" hidden>Isolated artwork at 4K, ready to export as a transparent 300 DPI print file.</p></fieldset>
     <fieldset><legend>Model</legend><div class="choices models" id="models"></div></fieldset>
     <fieldset><legend>Aspect ratio</legend><div class="choices ratios" id="ratios"></div></fieldset>
     <fieldset><legend>Resolution</legend><div class="choices segments" id="sizes"></div></fieldset>
-    <fieldset><legend>Variations</legend><div class="choices segments" id="counts"></div></fieldset>
+    <fieldset><legend id="counts-label">Variations</legend><div class="choices segments" id="counts"></div></fieldset>
     <div class="field"><label for="target">Save to</label><select id="target"></select></div>
   </div>
   <div class="composer-foot">

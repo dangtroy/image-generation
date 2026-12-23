@@ -32,7 +32,11 @@ CREATE INDEX IF NOT EXISTS images_project ON images(project_id);
 
 # Added after the first release, so existing libraries are upgraded on launch.
 # parent_id/root_id are image ids: what a version was made from, and the first image in its line.
-ADDED_COLUMNS = {"tee": "TEXT", "style_id": "INTEGER", "mode": "TEXT", "parent_id": "INTEGER", "root_id": "INTEGER"}
+# scene and light are only set on lifestyle photos.
+ADDED_COLUMNS = {
+    "tee": "TEXT", "style_id": "INTEGER", "mode": "TEXT", "parent_id": "INTEGER", "root_id": "INTEGER",
+    "scene": "TEXT", "light": "TEXT",
+}
 
 
 def now() -> str:
@@ -64,10 +68,14 @@ def init() -> None:
             "UPDATE images SET status='failed', error_kind='interrupted', "
             "error='The studio was closed before this finished.' WHERE status='pending'"
         )
+        if "ungraded" not in [row["name"] for row in conn.execute("PRAGMA table_info(images)")]:
+            conn.execute("ALTER TABLE images ADD COLUMN ungraded TEXT")  # Google's own file, before the photo grade
         # Deletes can be undone while the app is open; files go on the next launch.
-        gone = conn.execute("SELECT id, file FROM images WHERE deleted=1").fetchall()
+        gone = conn.execute("SELECT id, file, ungraded FROM images WHERE deleted=1").fetchall()
         conn.execute("DELETE FROM images WHERE deleted=1")
     for row in gone:
         if row["file"]:
             (config.IMAGES / row["file"]).unlink(missing_ok=True)
             (config.THUMBS / ("%d.webp" % row["id"])).unlink(missing_ok=True)
+        if row["ungraded"]:
+            (config.IMAGES / row["ungraded"]).unlink(missing_ok=True)

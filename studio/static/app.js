@@ -15,6 +15,7 @@ function h(tag, props = {}, ...children) {
 }
 
 const ICONS = {
+  camera: "M2 5h2.500l1-1.800h5l1 1.800H14v7.800H2zM8 6.800a2.200 2.200 0 1 0 0 4.400 2.200 2.200 0 0 0 0-4.400",
   plus: "M8 3v10M3 8h10", clock: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12M8 5v3.200l2 1.300",
   bookmark: "M4 2.500h8v11L8 10.500l-4 3z", folder: "M2 4.500V12.500h12V5.500H8L6.500 3.500H2z",
   sliders: "M2 5h7M12 5h2M2 11h2M7 11h7M10.500 3.500v3M5.500 9.500v3", close: "M4 4l8 8M12 4l-8 8",
@@ -46,12 +47,14 @@ async function api(path, options = {}) {
 
 /* ---------- state ---------- */
 let app = null;                       // server state: models, projects, defaults
-let view = { name: "recent" };        // recent | saved | project
+let view = { name: "recent" };        // recent | lifestyle | saved | project
 let images = [];
 let hasMore = false;
 let refs = [];
 let uploading = 0;
 let opts = null;                      // model, aspect, size, count
+let mode = "art";                     // which composer is showing: art, or photo for lifestyle
+let decks = {};                       // each composer keeps its own text, references and options
 let target = null;                    // project id new images go into
 let viewing = null;                   // image id open in the viewer
 let family = [];                      // every version related to the open image
@@ -59,7 +62,7 @@ let change = "";                      // half-typed change request in the viewer
 let versions = 2;
 const startedAt = new Map();
 
-const model = (id = opts.model) => app.models.find((m) => m.id === id);
+const model = (id = opts?.model) => app.models.find((m) => m.id === id);
 const modelName = (id) => id === "import" ? "Imported" : model(id)?.name || id;
 const findImage = (id) => family.find((i) => i.id === id) || images.find((i) => i.id === id);
 const date = (iso, long) => new Date(iso).toLocaleString(undefined, long
@@ -78,11 +81,33 @@ const guard = (fn) => async (...args) => { try { return await fn(...args); } cat
 
 /* ---------- draft (survives a refresh) ---------- */
 function saveDraft() {
-  try { localStorage.setItem("draft", JSON.stringify({ prompt: $("prompt").value, refs, opts })); } catch { /* private mode */ }
+  decks[mode] = { prompt: $("prompt").value, refs, opts };
+  try { localStorage.setItem("draft", JSON.stringify(decks)); } catch { /* private mode */ }
 }
 function loadDraft() {
-  try { return JSON.parse(localStorage.getItem("draft")) || {}; } catch { return {}; }
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem("draft")) || {}; } catch { /* unreadable draft */ }
+  const art = saved.art || (saved.opts ? saved : {}), photo = saved.photo || {};   // earlier versions kept one draft
+  const fill = (deck, base) => ({ prompt: deck.prompt || "", refs: deck.refs || [], opts: { ...base, ...(model(deck.opts?.model) ? deck.opts : {}) } });
+  const shoot = fill(photo, { model: app.models[0].id, aspect: "4:5", size: "1K", count: 1, light: app.lights[0].id, scenes: [app.scenes[0].id] });
+  shoot.opts.scenes = shoot.opts.scenes.filter((id) => app.scenes.some((s) => s.id === id));
+  if (!app.lights.some((l) => l.id === shoot.opts.light)) shoot.opts.light = app.lights[0].id;
+  return { art: fill(art, app.defaults), photo: shoot };
 }
+function useDeck(name) {
+  mode = name;
+  $("prompt").value = decks[name].prompt; ({ refs, opts } = decks[name]);
+  $("composer").classList.toggle("photo", mode === "photo");
+  $("composer").setAttribute("aria-label", mode === "photo" ? "Create lifestyle photos" : "Create artwork");
+  for (const el of document.querySelectorAll("[data-for]")) el.hidden = el.dataset.for !== mode;
+  $("prompt").placeholder = mode === "photo" ? "Anything specific for this shoot? Leave it empty to follow the brand book." : artHint;
+  document.querySelector("label[for=prompt]").textContent = mode === "photo" ? "Direction" : "Prompt";
+  drawOptions(); drawRefs();
+}
+const artHint = $("prompt").placeholder;
+const maxRefs = (deck = mode) => deck === "photo" ? app.max_product_photos : app.max_refs;
+const refName = (deck = mode) => deck === "photo" ? "product photos" : "reference images";
+const sceneName = (img) => app.scenes.find((s) => s.id === img.scene)?.name;
 
 /* ---------- sidebar ---------- */
 function navItem(iconName, label, isCurrent, onclick, count) {
@@ -92,6 +117,7 @@ function navItem(iconName, label, isCurrent, onclick, count) {
 function drawSidebar() {
   $("nav-views").replaceChildren(
     navItem("clock", "Recent generations", view.name === "recent", () => go({ name: "recent" })),
+    navItem("camera", "Lifestyle", view.name === "lifestyle", () => go({ name: "lifestyle" })),
     navItem("bookmark", "Saved artwork", view.name === "saved", () => go({ name: "saved" }), app.saved));
   $("nav-projects").replaceChildren(...(app.projects.length
     ? app.projects.map((p) => navItem("folder", p.name, view.name === "project" && view.id === p.id, () => go({ name: "project", id: p.id }), p.count))
@@ -99,7 +125,7 @@ function drawSidebar() {
   $("nav-styles").replaceChildren(
     ...app.styles.map((s) => navItem("swatch", s.name, false, () => { toggleMenu(false); styleDialog(s); }, s.refs.length)),
     navItem("plus", "New style", false, () => { toggleMenu(false); styleDialog(); }));
-  if (opts && !app.styles.some((s) => s.id === opts.style_id)) opts.style_id = null;
+  if (opts && mode === "art" && !app.styles.some((s) => s.id === opts.style_id)) opts.style_id = null;
   $("style").replaceChildren(h("option", { value: "" }, "No style"),
     ...app.styles.map((s) => h("option", { value: s.id }, s.name)), h("option", { value: "new" }, "New style…"));
   $("style").value = opts?.style_id ?? "";
@@ -116,7 +142,7 @@ const currentProject = () => app.projects.find((p) => p.id === view.id);
 
 function drawHead() {
   const project = view.name === "project" ? currentProject() : null;
-  $("view-title").textContent = project?.name || (view.name === "saved" ? "Saved artwork" : "Recent generations");
+  $("view-title").textContent = project?.name || { saved: "Saved artwork", lifestyle: "Lifestyle photos" }[view.name] || "Recent generations";
   $("view-actions").replaceChildren(...(project ? [
     iconBtn("edit", "Rename project", () => nameDialog(project)),
     iconBtn("trash", "Delete project", () => confirmDeleteProject(project)),
@@ -132,13 +158,15 @@ const importFiles = guard(async (files) => {
     if (project) form.append("project_id", project);
     try { await api("/import", { method: "POST", form }); } catch (e) { toast(e.message); }
   }
-  if (view.name === "saved") await go({ name: "recent" }); else await loadImages();
+  if (["saved", "lifestyle"].includes(view.name)) await go({ name: "recent" }); else await loadImages();
   await refreshState();
 });
 const go = guard(async (next) => {
   toggleMenu(false);
   view = next;
   if (view.name === "project") target = view.id;
+  const wanted = view.name === "lifestyle" ? "photo" : "art";
+  if (wanted !== mode) { saveDraft(); useDeck(wanted); }
   images = [];
   drawSidebar(); drawHead();
   await loadImages();
@@ -164,38 +192,45 @@ function drawOptions() {
   $("ratios").replaceChildren(...["auto", ...m.ratios].map((r) => choice("aspect", r, r === opts.aspect, [ratioShape(r), h("span", {}, r === "auto" ? "Auto" : r)], r === "auto" ? "auto" : null)));
   // Plain object keys like "512" sort first, which is the order we want.
   $("sizes").replaceChildren(...Object.keys(m.sizes).map((s) => choice("size", s, s === opts.size, [s === "512" ? "512px" : s])));
-  $("counts").replaceChildren(...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => choice("count", n, n === opts.count, [String(n)])));
+  $("counts-label").textContent = mode === "photo" ? "Takes of each shot" : "Variations";
+  $("counts").replaceChildren(...(mode === "photo" ? [1, 2, 3, 4] : [1, 2, 3, 4, 5, 6, 7, 8]).map((n) => choice("count", n, n === opts.count, [String(n)])));
+  if (mode === "photo") {
+    $("lights").replaceChildren(...app.lights.map((l) => choice("light", l.id, l.id === opts.light, [l.name])));
+    if (!$("shots").contains(document.activeElement)) $("shots").replaceChildren(...app.scenes.map((s) => h("label", {},
+      h("input", { type: "checkbox", name: "scene", value: s.id, checked: opts.scenes.includes(s.id) }), h("span", {}, s.name), h("small", {}, s.group))));
+  }
   $("tees").replaceChildren(...[["", "Anything"], ["dark", "Dark tee"], ["light", "Light tee"]].map(([v, t]) => choice("tee", v, v === (opts.tee || ""), [t])));
   $("tee-hint").hidden = !opts.tee;
   if (focused) document.querySelector(`input[name="${focused.name}"]:checked`)?.focus();
   drawGenerate();
 }
 function drawGenerate() {
-  const total = model().sizes[opts.size] * opts.count;
-  $("generate-label").textContent = uploading ? "Adding references" : `Generate ${opts.count} image${opts.count > 1 ? "s" : ""}`;
-  $("cost").textContent = `About $${total.toFixed(2)} on your Google account`;
-  $("generate").disabled = uploading > 0 || !$("prompt").value.trim() || !app.key_source;
+  const photo = mode === "photo", number = opts.count * (photo ? opts.scenes.length : 1), noun = photo ? "photo" : "image";
+  $("generate-label").textContent = uploading ? "Adding " + (photo ? "product photos" : "references") : number ? `Generate ${number} ${noun}${number > 1 ? "s" : ""}` : "Choose a shot";
+  $("cost").textContent = number ? `About $${(model().sizes[opts.size] * number).toFixed(2)} on your Google account` : "";
+  $("generate").disabled = uploading > 0 || !number || (!photo && !$("prompt").value.trim()) || !app.key_source;
 }
 function drawRefs() {
   $("refs").replaceChildren(
     ...refs.map((r) => h("div", { class: "ref" }, h("img", { src: r.url, alt: r.name, title: r.name }),
       h("button", { type: "button", "aria-label": "Remove " + r.name, onclick: () => { refs = refs.filter((x) => x !== r); drawRefs(); } }, icon("close")))),
     ...Array.from({ length: uploading }, () => h("div", { class: "ref loading" })));
-  $("add-refs").replaceChildren(icon("image"), refs.length ? `References ${refs.length}/${app.max_refs}` : "Add references");
+  $("add-refs").replaceChildren(icon("image"), mode === "photo" ? (refs.length ? `Product photos ${refs.length}/${maxRefs()}` : "Add product photos") : refs.length ? `References ${refs.length}/${maxRefs()}` : "Add references");
   drawGenerate(); saveDraft();
 }
-function attach(list) {
-  const fresh = list.filter((r) => !refs.some((x) => x.id === r.id));
-  const room = app.max_refs - refs.length;
-  refs.push(...fresh.slice(0, room));
-  if (fresh.length > room) toast(`You can use up to ${app.max_refs} reference images.`);
+function attach(list, deck = mode) {
+  const into = deck === mode ? refs : decks[deck].refs;   // an upload can finish after switching areas
+  const fresh = list.filter((r) => !into.some((x) => x.id === r.id));
+  const room = maxRefs(deck) - into.length;
+  into.push(...fresh.slice(0, room));
+  if (fresh.length > room) toast(`You can use up to ${maxRefs(deck)} ${refName(deck)}.`);
   drawRefs();
 }
 const upload = guard(async (files) => {
   files = [...files].filter((f) => f.type.startsWith("image/"));
   if (!files.length) return toast("Reference files need to be images.");
-  const room = app.max_refs - refs.length;
-  if (files.length > room) toast(`You can use up to ${app.max_refs} reference images.`);
+  const deck = mode, room = maxRefs() - refs.length;
+  if (files.length > room) toast(`You can use up to ${maxRefs()} ${refName()}.`);
   files = files.slice(0, room);
   uploading += files.length; drawRefs();
   const results = await Promise.all(files.map(async (file) => {
@@ -203,7 +238,7 @@ const upload = guard(async (files) => {
     try { return await api("/refs", { method: "POST", form }); } catch (e) { toast(e.message); return []; }
   }));
   uploading -= files.length;
-  attach(results.flat());
+  attach(results.flat(), deck);
 });
 function clearPrompt() {
   const before = { text: $("prompt").value, refs };
@@ -213,7 +248,7 @@ function clearPrompt() {
 }
 function addStarted(list) {
   list.forEach((i) => startedAt.set(i.id, Date.now()));
-  const shown = view.name === "recent" || (view.name === "project" && list[0].project_id === view.id);
+  const shown = view.name === "recent" || (view.name === "lifestyle" && list[0].scene) || (view.name === "project" && list[0].project_id === view.id);
   if (shown) images = [...list, ...images];
   drawGrid(); poll();
   return shown;
@@ -222,8 +257,10 @@ const generate = guard(async () => {
   if ($("generate").disabled) return;
   $("generate").disabled = true;
   try {
-    const list = await api("/generations", { method: "POST", body: { prompt: $("prompt").value, ...opts, refs: refs.map((r) => r.id), project_id: target } });
-    api("/settings/defaults", { method: "PUT", body: opts }).catch(() => {});
+    const text = $("prompt").value, shared = { ...opts, refs: refs.map((r) => r.id), project_id: target };
+    const list = mode === "photo" ? await api("/shoots", { method: "POST", body: { direction: text, ...shared } })
+      : await api("/generations", { method: "POST", body: { prompt: text, ...shared } });
+    if (mode === "art") api("/settings/defaults", { method: "PUT", body: opts }).catch(() => {});
     if (!addStarted(list)) await go(target ? { name: "project", id: target } : { name: "recent" });
     if (matchMedia("(max-width: 760px)").matches) $("gallery").scrollIntoView({ behavior: "smooth" });
     else $("gallery").scrollTop = 0;
@@ -257,7 +294,7 @@ function tile(img) {
         h("button", { type: "button", class: "btn quiet", onclick: () => remove(img) }, "Dismiss"))));
   } else {
     frame.append(
-      h("button", { type: "button", class: "open", "aria-label": "Open image: " + img.prompt.slice(0, 100), onclick: () => openViewer(img.id) },
+      h("button", { type: "button", class: "open", "aria-label": "Open image: " + (img.prompt || sceneName(img) || "").slice(0, 100), onclick: () => openViewer(img.id) },
         h("img", { src: img.thumb, alt: "", loading: "lazy" })),
       img.saved && h("span", { class: "kept", title: "Saved" }, icon("bookmark")),
       h("div", { class: "bar" },
@@ -268,7 +305,7 @@ function tile(img) {
         iconBtn("trash", "Delete", () => remove(img))));
   }
   return h("article", { class: "tile" }, frame,
-    h("div", { class: "cap" }, h("span", {}, modelName(img.model)), h("time", { datetime: img.created_at }, date(img.created_at))));
+    h("div", { class: "cap" }, h("span", {}, sceneName(img) || modelName(img.model)), h("time", { datetime: img.created_at }, date(img.created_at))));
 }
 let columnCount = 0;
 function drawGrid() {
@@ -288,6 +325,7 @@ function drawGrid() {
   if (!images.length) {
     const [title, text] = {
       recent: ["Nothing here yet", "Write a prompt and generate. Every image you make shows up here and stays on this computer."],
+      lifestyle: ["No lifestyle photos yet", "Add photos of the product, pick your shots, and generate. Each photo follows the brand book and is finished with Grade 01."],
       saved: ["No saved artwork", "Save the images worth keeping and they'll collect here."],
       project: ["This project is empty", "New images go here while the project is open. You can also move existing ones in from the image viewer."],
     }[view.name];
@@ -345,7 +383,14 @@ const useAsReference = guard(async (img) => {
   if ($("viewer").open) $("viewer").close();
   attach([ref]);
   $("prompt").focus();
-  toast("Added as a reference. Describe what to change.");
+  toast(mode === "photo" ? "Added to the product photos." : "Added as a reference. Describe what to change.");
+});
+const shootIt = guard(async (img) => {
+  const ref = await api(`/images/${img.id}/reference`, { method: "POST" });
+  $("viewer").close();
+  await go({ name: "lifestyle" });
+  attach([ref]);
+  toast("Added to the product photos. Pick your shots.");
 });
 const regenerate = guard(async (img) => {
   const list = await api(`/images/${img.id}/regenerate`, { method: "POST" });
@@ -359,7 +404,7 @@ const retry = guard(async (img) => {
   images = images.filter((i) => i.id !== img.id);
   addStarted(list);
 });
-function download(img) { h("a", { href: `/api/images/${img.id}/download`, download: "" }).click(); }
+function download(img, query = "") { h("a", { href: `/api/images/${img.id}/download${query}`, download: "" }).click(); }
 const remove = guard(async (img) => {
   await api("/images/" + img.id, { method: "DELETE" });
   const at = images.findIndex((i) => i.id === img.id);
@@ -384,12 +429,21 @@ const moveTo = guard(async (img, id) => {
   await refreshState();
   toast(id ? `Moved to ${app.projects.find((p) => p.id === id).name}.` : "Removed from project.");
 });
-function reusePrompt(img) {
+const reusePrompt = guard(async (img) => {
+  if (img.scene) {
+    $("viewer").close();
+    await go({ name: "lifestyle" });
+    // A follow-up's first reference is the photo it came from, not the product.
+    decks.photo = { prompt: img.mode === "change" ? "" : img.prompt, refs: img.refs.slice(img.mode ? 1 : 0), opts: { ...opts, model: img.model, aspect: img.aspect, size: img.size, light: img.light, scenes: [img.scene] } };
+    useDeck("photo");
+    return;
+  }
+  if (mode === "photo") await go({ name: "recent" });
   $("prompt").value = img.prompt; refs = [...img.refs];
   if (img.imported) refs = [];
   else opts = { model: img.model, aspect: img.aspect, size: img.size, tee: img.tee, count: opts.count, style_id: img.style_id };
   $("viewer").close(); drawSidebar(); drawOptions(); drawRefs(); $("prompt").focus();
-}
+});
 
 /* ---------- viewer ---------- */
 const viewable = () => images.filter((i) => i.status === "done");
@@ -444,8 +498,9 @@ function drawViewer() {
     ...(img.imported ? [] : [["Aspect ratio", img.aspect === "auto" ? "Auto" : img.aspect], ["Resolution", img.size === "512" ? "512px" : img.size]])];
   const usedStyle = app.styles.find((s) => s.id === img.style_id);
   if (usedStyle) facts.push(["Style", usedStyle.name]);
+  if (img.scene) facts.unshift(["Shot", sceneName(img) || "Retired shot"], ["Light", app.lights.find((l) => l.id === img.light)?.name || ""]);
   const price = (model().sizes[opts.size] * versions).toFixed(2);
-  const wanted = h("textarea", { id: "change", rows: 2, maxlength: 20000, placeholder: "Thicker lines, drop the text, make it two colors", oninput: (e) => { change = e.target.value; apply.disabled = !change.trim(); } });
+  const wanted = h("textarea", { id: "change", rows: 2, maxlength: 20000, placeholder: img.scene ? "Crop in closer, turn them away from the camera" : "Thicker lines, drop the text, make it two colors", oninput: (e) => { change = e.target.value; apply.disabled = !change.trim(); } });
   wanted.value = change;
   const apply = h("button", { type: "button", class: "btn primary", disabled: !change.trim(), onclick: () => iterate(img, "change") }, "Make changes");
   wanted.addEventListener("keydown", (e) => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && change.trim()) { e.preventDefault(); iterate(img, "change"); } });
@@ -459,16 +514,17 @@ function drawViewer() {
   project.value = img.project_id ?? "";
   $("details").replaceChildren(
     h("div", { class: "details-head" }, h("span", {}, at >= 0 ? `${at + 1} of ${list.length}${hasMore ? "+" : ""}` : "Earlier version"), iconBtn("close", "Close", () => $("viewer").close())),
-    h("p", { class: "prompt" }, img.prompt || "More like the original"),
+    h("p", { class: "prompt" }, img.prompt || (img.scene && !img.mode ? sceneName(img) : "More like the original")),
     h("div", { class: "iterate" }, h("label", { class: "sr", for: "change" }, "What should change?"), wanted, howMany,
       h("div", { class: "pair" }, apply, h("button", { type: "button", class: "btn", onclick: () => iterate(img, "similar") }, "More like this")),
       h("p", { class: "hint" }, `${versions} version${versions > 1 ? "s" : ""} with ${modelName(opts.model)} at ${opts.size === "512" ? "512px" : opts.size}, about $${price}`)),
     img.refs.length ? h("div", { class: "refs" }, img.refs.map((r) => h("img", { src: r.url, alt: "Reference: " + r.name, title: r.name }))) : "",
     h("dl", {}, facts.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
     h("div", { class: "actions" },
-      button("image", "Use as reference", () => useAsReference(img)), button("shirt", "Print file", () => printDialog(img)),
+      button("image", "Use as reference", () => useAsReference(img)), img.scene ? button("download", "Ungraded copy", () => download(img, "?ungraded=true")) : button("shirt", "Print file", () => printDialog(img)),
       button("download", "Download", () => download(img)), button("bookmark", img.saved ? "Unsave" : "Save", () => toggleSaved(img)),
-      !img.imported && button("redo", "Regenerate", () => regenerate(img)), !img.imported && button("edit", "Reuse prompt", () => reusePrompt(img)),
+      !img.imported && button("redo", "Regenerate", () => regenerate(img)), !img.imported && button("edit", img.scene ? "Reuse setup" : "Reuse prompt", () => reusePrompt(img)),
+      !img.scene && button("camera", "Shoot in Lifestyle", () => shootIt(img), "wide"),
       button("trash", "Delete image", () => remove(img), "quiet danger wide")),
     h("div", { class: "filing" }, h("div", { class: "field" }, h("label", { for: "to-style" }, "Add to style"), board),
       h("div", { class: "field" }, h("label", { for: "move" }, "Project"), project)));
@@ -681,7 +737,11 @@ $("target").onchange = (e) => { target = Number(e.target.value) || null; };
 $("composer").addEventListener("submit", (e) => { e.preventDefault(); generate(); });
 $("composer").addEventListener("change", (e) => {
   const { name, value } = e.target;
-  if (!["model", "aspect", "size", "count", "tee"].includes(name)) return;
+  if (name === "scene") {
+    opts.scenes = [...$("shots").querySelectorAll(":checked")].map((box) => box.value);
+    drawGenerate(); return saveDraft();
+  }
+  if (!["model", "aspect", "size", "count", "tee", "light"].includes(name)) return;
   opts[name] = name === "count" ? Number(value) : value || null;
   // One 4K image at a time: finals cost the most, so extra copies are a choice.
   if (name === "tee" && value) Object.assign(opts, { model: "gemini-3-pro-image", aspect: "4:5", size: "4K", count: 1 });
@@ -726,12 +786,9 @@ new ResizeObserver(() => {
 (async () => {
   try {
     app = await api("/state");
-    const draft = loadDraft();
-    opts = { ...app.defaults, ...(draft.opts || {}) };
-    if (!model()) opts = { ...app.defaults };
-    refs = draft.refs || [];
-    $("prompt").value = draft.prompt || "";
-    drawSidebar(); drawHead(); drawOptions(); drawRefs();
+    decks = loadDraft();
+    useDeck("art");
+    drawSidebar(); drawHead();
     await loadImages();
   } catch (e) { toast(e.message); }
 })();

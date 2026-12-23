@@ -106,6 +106,16 @@ legend, .field label { padding: 0; margin-bottom: 6px; font-size: 12px; font-wei
 .ratios label:hover { background: var(--raised); }
 .ratios label:has(:checked) { background: var(--raised); border-color: var(--line-strong); color: var(--text); }
 .ratios label:has(:checked) b { border-color: var(--court); }
+.shots { border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
+.shots label { display: flex; align-items: center; gap: 10px; height: 31px; padding: 0 12px; cursor: pointer; color: var(--muted); }
+.shots label:hover, .shots label:has(:checked) { color: var(--text); }
+.shots label:has(:checked) { background: var(--raised); }
+.shots label:has(:focus-visible) { outline: 2px solid var(--court); outline-offset: -2px; }
+.shots input { width: 14px; height: 14px; margin: 0; accent-color: var(--court); outline: 0; cursor: pointer; }
+.shots span { flex: 1; }
+.shots small { font-size: 12px; color: var(--faint); }
+.composer.photo .prompt-box { display: flex; flex-direction: column; }
+.composer.photo .prompt-box textarea { order: 3; height: 76px; min-height: 76px; padding: 10px 14px; border-top: 1px solid var(--line); }
 .segments { display: flex; padding: 2px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--r); }
 .segments label { flex: 1; height: 28px; display: grid; place-items: center; border-radius: 3px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .segments label:hover { color: var(--text); }

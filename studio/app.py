@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
-from . import config, db, gemini, printfile
+from . import config, db, gemini, lifestyle, printfile
 
 log = logging.getLogger("studio")
 workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="generate")
@@ -65,6 +65,18 @@ class GenerateIn(BaseModel):
     style_id: Optional[int] = None
 
 
+class ShootIn(BaseModel):
+    scenes: List[str] = Field(min_length=1, max_length=len(lifestyle.SCENES))
+    light: str
+    direction: str = Field(default="", max_length=20000)
+    model: str
+    aspect: str
+    size: str
+    count: int = Field(ge=1, le=lifestyle.MAX_TAKES)  # takes of each shot
+    refs: List[str] = Field(default_factory=list, max_length=lifestyle.MAX_PRODUCT_PHOTOS)
+    project_id: Optional[int] = None
+
+
 class IterateIn(BaseModel):
     mode: Literal["change", "similar"]
     prompt: str = Field(default="", max_length=20000)
@@ -107,7 +119,7 @@ class KeyIn(BaseModel):
 IMPORTED = "import"  # stored as the model of images brought in from elsewhere
 IMAGE_SQL = (
     "SELECT i.*, g.prompt, g.model, g.aspect, g.size, g.refs, g.tee, "
-    "g.style_id, g.mode, g.parent_id, g.root_id FROM images i "
+    "g.style_id, g.mode, g.parent_id, g.root_id, g.scene, g.light FROM images i "
     "JOIN generations g ON g.id = i.generation_id "
 )
 
@@ -132,6 +144,7 @@ def images_out(conn, rows) -> list:
             "width": row["width"], "height": row["height"], "prompt": row["prompt"], "model": row["model"],
             "aspect": row["aspect"], "size": row["size"], "tee": row["tee"],
             "style_id": row["style_id"], "mode": row["mode"], "imported": row["model"] == IMPORTED,
+            "scene": row["scene"], "light": row["light"], "graded": bool(row["ungraded"]),
             "refs": [known[r] for r in json.loads(row["refs"]) if r in known],
             "url": "/files/images/" + row["file"] if done else None,
             "thumb": "/files/thumbs/%d.webp" % row["id"] if done else None,
@@ -160,6 +173,11 @@ def get_refs(conn, ids) -> list:
 
 def get_style(conn, style_id: Optional[int]):
     return conn.execute("SELECT * FROM styles WHERE id=?", (style_id,)).fetchone() if style_id else None
+
+
+def source_file(row):
+    """The file to build on. For photos that's the one before the grade, so the grade never stacks."""
+    return config.IMAGES / (row["ungraded"] or row["file"])
 
 
 def check_options(model: str, aspect: str, size: str) -> None:
@@ -251,8 +269,11 @@ def run_job(image_id: int) -> None:
             room = min(config.MODELS_BY_ID[row["model"]]["style_refs"], config.MAX_REFERENCES - len(refs))
             # A different handful from the board each time, so variations don't all lean on the same few.
             looks = get_refs(conn, random.sample(looks, min(len(looks), room)))
-        prompt = gemini.compose(
-            row["prompt"], row["tee"], row["mode"], style["guide"] if style else "", len(refs), len(looks))
+        if row["scene"]:
+            prompt = lifestyle.compose(row["prompt"], row["scene"], row["light"], row["mode"], len(refs))
+        else:
+            prompt = gemini.compose(
+                row["prompt"], row["tee"], row["mode"], style["guide"] if style else "", len(refs), len(looks))
         key, _ = config.find_key()
         if not key:
             raise gemini.StudioError("key", "No API key found. Add one in Settings.")
@@ -264,11 +285,16 @@ def run_job(image_id: int) -> None:
         filename = "remige-%05d.%s" % (image_id, EXTENSIONS.get(mime, "png"))
         (config.IMAGES / filename).write_bytes(data)
         image = Image.open(io.BytesIO(data))
+        ungraded = None
+        if row["scene"]:
+            image = lifestyle.finish(image)
+            ungraded, filename, mime = filename, "remige-%05d-grade01.jpg" % image_id, "image/jpeg"
+            image.save(config.IMAGES / filename, "JPEG", quality=95, subsampling=0)
         make_thumb(image, config.THUMBS / ("%d.webp" % image_id))
         with db.connect() as conn:
             conn.execute(
-                "UPDATE images SET status='done', file=?, mime=?, width=?, height=? WHERE id=?",
-                (filename, mime, image.width, image.height, image_id),
+                "UPDATE images SET status='done', file=?, mime=?, width=?, height=?, ungraded=? WHERE id=?",
+                (filename, mime, image.width, image.height, ungraded, image_id),
             )
     except Exception as exc:  # noqa: BLE001 - a job must always end in a visible state
         problem = gemini.explain(exc)
@@ -316,13 +342,28 @@ def create_generation(body: GenerateIn):
         aspect=body.aspect, size=body.size, tee=body.tee, style_id=body.style_id)
 
 
+@app.post("/api/shoots")
+def create_shoot(body: ShootIn):
+    """Lifestyle photos: every chosen shot, with the same product, light and settings."""
+    scenes = list(dict.fromkeys(body.scenes))
+    if body.light not in lifestyle.LIGHTS_BY_ID or any(s not in lifestyle.SCENES_BY_ID for s in scenes):
+        raise HTTPException(400, "Unknown shot or light.")
+    check_options(body.model, body.aspect, body.size)
+    images = []
+    for scene in scenes:
+        images = start(
+            list(dict.fromkeys(body.refs)), body.project_id, body.count, prompt=body.direction.strip(), model=body.model,
+            aspect=body.aspect, size=body.size, scene=scene, light=body.light) + images
+    return images
+
+
 @app.post("/api/images/{image_id}/regenerate")
 def regenerate(image_id: int):
     with db.connect() as conn:
         row = get_image(conn, image_id)
     if row["model"] == IMPORTED:
         raise HTTPException(400, "Imported images can't be regenerated. Use “More like this”.")
-    same = ("prompt", "model", "aspect", "size", "tee", "style_id", "mode", "parent_id", "root_id")
+    same = ("prompt", "model", "aspect", "size", "tee", "style_id", "mode", "parent_id", "root_id", "scene", "light")
     return start(json.loads(row["refs"]), row["project_id"], 1, **{name: row[name] for name in same})
 
 
@@ -342,12 +383,17 @@ def iterate(image_id: int, body: IterateIn):
         if aspect not in config.MODELS_BY_ID.get(body.model, {"ratios": []})["ratios"]:
             aspect = "auto"
         check_options(body.model, aspect, body.size)
-        source = store_reference(conn, (config.IMAGES / row["file"]).read_bytes(), row["file"])
+        source = store_reference(conn, source_file(row).read_bytes(), row["file"])
+        products = []
+        if row["scene"]:
+            # Send the product photos again so the garment doesn't drift. A follow-up's own first image is its source.
+            products = json.loads(row["refs"])[1 if row["mode"] else 0:]
         if body.mode == "similar" and not prompt and not imported and row["mode"] != "change":
             prompt = row["prompt"]
     return start(
-        [source["id"]], row["project_id"], body.count, prompt=prompt, model=body.model, aspect=aspect,
-        size=body.size, tee=row["tee"], style_id=body.style_id, mode=body.mode,
+        [source["id"]] + products, row["project_id"], body.count, prompt=prompt, model=body.model, aspect=aspect,
+        size=body.size, tee=row["tee"], style_id=None if row["scene"] else body.style_id, mode=body.mode,
+        scene=row["scene"], light=row["light"],
         parent_id=image_id, root_id=row["root_id"] or image_id)
 
 
@@ -392,6 +438,8 @@ def list_images(view: str = "recent", project: Optional[int] = None, before: Opt
     where, args = ["i.deleted=0"], []
     if view == "saved":
         where.append("i.saved=1")
+    elif view == "lifestyle":
+        where.append("g.scene IS NOT NULL")
     elif view == "project":
         where.append("i.project_id=?")
         args.append(project)
@@ -452,15 +500,17 @@ def image_to_reference(image_id: int):
         row = get_image(conn, image_id)
         if row["status"] != "done":
             raise HTTPException(400, "That image isn't finished yet.")
-        return store_reference(conn, (config.IMAGES / row["file"]).read_bytes(), row["file"])
+        return store_reference(conn, source_file(row).read_bytes(), row["file"])
 
 
 @app.get("/api/images/{image_id}/download")
-def download(image_id: int):
+def download(image_id: int, ungraded: bool = False):
     with db.connect() as conn:
         row = get_image(conn, image_id)
     if row["status"] != "done":
         raise HTTPException(400, "That image isn't finished yet.")
+    if ungraded and row["ungraded"]:
+        return FileResponse(source_file(row), filename=row["ungraded"])
     return FileResponse(config.IMAGES / row["file"], media_type=row["mime"], filename=row["file"])
 
 
@@ -599,7 +649,9 @@ def state():
     return {
         "app": "remige-studio", "models": config.MODELS, "defaults": config.get_defaults(), "projects": projects,
         "styles": styles, "saved": saved, "key_source": source, "library": str(config.IMAGES), "max_refs": config.MAX_REFERENCES,
-        "max_style_images": config.MAX_STYLE_IMAGES,
+        "max_style_images": config.MAX_STYLE_IMAGES, "max_product_photos": lifestyle.MAX_PRODUCT_PHOTOS,
+        "scenes": [{"id": s[0], "name": s[1], "group": s[2]} for s in lifestyle.SCENES],
+        "lights": [{"id": x[0], "name": x[1]} for x in lifestyle.LIGHTS],
     }
 
 
