@@ -106,6 +106,26 @@ legend, .field label { padding: 0; margin-bottom: 6px; font-size: 12px; font-wei
 .ratios label:hover { background: var(--raised); }
 .ratios label:has(:checked) { background: var(--raised); border-color: var(--line-strong); color: var(--text); }
 .ratios label:has(:checked) b { border-color: var(--court); }
+.roles { border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
+.role { display: flex; align-items: center; gap: 6px; min-height: 48px; padding-right: 8px; }
+.role + .role { border-top: 1px solid var(--line); }
+.role .pick { flex: 1; min-width: 0; align-self: stretch; display: flex; align-items: center; gap: 10px; padding: 0 4px 0 12px; border: 0; background: none; text-align: left; color: var(--text); }
+.role .pick small { display: block; font-size: 12px; color: var(--faint); }
+.role .pick svg { margin-left: auto; color: var(--muted); }
+.role:hover { background: var(--raised); }
+.role .pick:focus-visible { outline-offset: -2px; }
+.role .ref { width: 36px; height: 36px; }
+.role .ref button { inset: 0; width: 100%; height: 100%; opacity: 0; }
+.role .ref:hover button, .role .ref button:focus-visible { opacity: 1; }
+.picker { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; margin-top: 14px; max-height: 52dvh; overflow-y: auto; padding: 3px; }
+.picker button { aspect-ratio: 1; padding: 0; border: 0; border-radius: 3px; overflow: hidden; background: var(--raised); }
+.picker button:hover { outline: 2px solid var(--court); outline-offset: 1px; }
+.picker img { width: 100%; height: 100%; object-fit: cover; }
+.picker p { grid-column: 1 / -1; padding: 24px 0; }
+.pick-bar { display: flex; gap: 8px; }
+.lead { margin-bottom: 6px; color: var(--muted); }
+.trio { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.trio .btn { padding: 0 6px; }
 .shots { border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
 .shots label { display: flex; align-items: center; gap: 10px; height: 31px; padding: 0 12px; cursor: pointer; color: var(--muted); }
 .shots label:hover, .shots label:has(:checked) { color: var(--text); }
@@ -257,5 +277,5 @@ dialog::backdrop { background: #060607cc; }
   .stage img { max-width: 100%; }
   .details { border-left: 0; overflow: visible; }
 }
-@media (hover: none) { .tile .bar { opacity: 1; } .icon-btn { width: 36px; height: 36px; } }
+@media (hover: none) { .role .ref button { opacity: 1; inset: 0 0 auto auto; width: 20px; height: 20px; } .tile .bar { opacity: 1; } .icon-btn { width: 36px; height: 36px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }

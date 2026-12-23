@@ -50,7 +50,8 @@
 
     <fieldset data-for="photo"><legend>Shots</legend><div class="shots" id="shots"></div></fieldset>
     <fieldset data-for="photo"><legend>Light</legend><div class="choices segments" id="lights"></div></fieldset>
-    <div class="field" data-for="art"><label for="style">Style</label><select id="style"></select></div>
+    <fieldset data-for="art"><legend>Take from your designs</legend><div class="roles" id="roles"></div></fieldset>
+    <div class="field" data-for="art"><label for="style">Saved style</label><select id="style"></select></div>
     <fieldset data-for="art"><legend>Artwork for</legend><div class="choices segments" id="tees"></div><p class="hint" id="tee-hint" hidden>Isolated artwork at 4K, ready to export as a transparent 300 DPI print file.</p></fieldset>
     <fieldset><legend>Model</legend><div class="choices models" id="models"></div></fieldset>
     <fieldset><legend>Aspect ratio</legend><div class="choices ratios" id="ratios"></div></fieldset>
@@ -65,6 +66,7 @@
 </form>
 
 <main class="gallery" id="gallery" tabindex="-1">
+  <input type="file" id="role-file" accept="image/*" multiple hidden>
   <input type="file" id="import-file" accept="image/*" multiple hidden>
   <div class="import-hint">Drop to import into your library</div>
   <header class="gallery-head">

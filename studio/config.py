@@ -17,6 +17,7 @@ STATIC = Path(__file__).resolve().parent / "static"
 COMMON_RATIOS = ["1:1", "4:5", "3:4", "2:3", "9:16", "5:4", "4:3", "3:2", "16:9", "21:9"]
 MAX_REFERENCES = 14
 MAX_VARIATIONS = 8
+ROLES = {"style": 3, "composition": 1, "product": 3}  # how many images each role can take
 MAX_STYLE_IMAGES = 20
 
 # Prices are Google's listed USD rate per output image, checked December 2026.

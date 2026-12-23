@@ -16,7 +16,8 @@ After that, double-click **REMIGE Studio.command** to start. Close its window to
 
 ## Getting the look you want
 
-- **Style:** a board of up to 20 images you like. The studio studies them, writes a style guide you can edit, and sends both with every new image while the style is on. Your best results can be added to it from the image viewer.
+- **Take from your designs:** pick one design for its style, another for its composition, and another for the product, then describe the new design. Pick from your library or upload. The same buttons are under any open image.
+- **Saved style:** a board of up to 20 images you like. The studio studies them, writes a style guide you can edit, and sends both with every new image while the style is on. Your best results can be added to it from the image viewer.
 - **Import:** drop images from anywhere onto the gallery to browse and iterate on them.
 - **Make changes / More like this:** open any image to change one thing, or to get fresh designs in the same look. Every version stays in the strip under the image.
 
@@ -26,7 +27,7 @@ Set **Artwork for** to Dark tee or Light tee. That switches to Nano Banana Pro, 
 
 ## Lifestyle photos
 
-Open **Lifestyle**, add photos of the product, tick the shots you want and generate. You can also open any artwork and choose **Shoot in Lifestyle**. Flat artwork is shown printed on the back of a washed-black tee.
+Open **Lifestyle**, add photos of the product, tick the shots you want and generate. You can also open any artwork and choose **Lifestyle shot**. Flat artwork is shown printed on the back of a washed-black tee.
 
 The shot list, light and photo rules follow the REMIGE brand book and live in `studio/lifestyle.py`. Every photo is finished with Grade 01 on your computer. Google's own file is kept too, under **Ungraded copy**. To use your exact grade file, put `REMIGE Grade 01.cube` in the `library` folder.
 

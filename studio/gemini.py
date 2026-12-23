@@ -72,7 +72,29 @@ def text_rule(prompt: str, mode=None) -> str:
     )
 
 
-def compose(prompt: str, tee=None, mode=None, guide: str = "", content_count: int = 0, style_count: int = 0) -> str:
+ROLE_BRIEFS = {
+    "style": "Style, from %s: match the drawing or print technique, line weight, shading method, palette, texture and level of detail exactly, "
+             "as if the same artist made it.",
+    "composition": "Composition, from %s: match the layout only, meaning where things sit, their scale, direction and pose, the overall "
+                   "silhouette and the empty space.",
+    "product": "Product, from %s: this is the thing to show. Keep its shape, construction, proportions and identifying details accurate.",
+}
+
+
+def role_brief(roles: dict) -> str:
+    """What to take from each reference. `roles` maps a role to 1-based image numbers."""
+    lines = [
+        ROLE_BRIEFS[role] % ("image " + " and ".join(str(n) for n in roles[role]))
+        for role in ROLE_BRIEFS if roles.get(role)]
+    if not lines:
+        return ""
+    return "\n".join(
+        ["Each reference image below has a job. Take only what its line says and leave everything else in it behind, including its "
+         "subject unless it is the product, and any wording."] + lines +
+        ["Combine them into one new, coherent design of what is described below. Do not copy or collage the references."])
+
+
+def compose(prompt: str, tee=None, mode=None, guide: str = "", content_count: int = 0, style_count: int = 0, roles=None) -> str:
     """Build the full instruction. The short prompt the person typed is what gets stored and shown."""
     parts = []
     if style_count:
@@ -83,11 +105,12 @@ def compose(prompt: str, tee=None, mode=None, guide: str = "", content_count: in
             "composition. Do not copy their subjects, wording or logos." % which)
     if guide:
         parts.append("Style guide: " + guide)
+    parts.append(role_brief(roles or {}))
     if mode == "change":
         if tee:
             parts.append("This is an isolated T-shirt graphic. Keep the background one flat, solid %s." % TEE_COLORS[tee])
         parts += [CHANGE_BRIEF + prompt, text_rule(prompt, mode)]
-        return "\n\n".join(parts)
+        return "\n\n".join(p for p in parts if p)
     if mode == "similar":
         parts.append(SIMILAR_BRIEF)
     # The tee color doubles as the background, so removing it lets the shirt show through.

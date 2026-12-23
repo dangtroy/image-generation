@@ -412,3 +412,38 @@ def test_grade_matches_the_brand_book(monkeypatch):
         assert grade(0, 0, 0) == black
     finally:
         lifestyle.CUBE.unlink()
+
+
+def test_each_reference_is_sent_with_its_job():
+    ids = [upload(png(), "%d.png" % n).json()[0]["id"] for n in range(3)]
+    roles = {"style": [ids[1]], "composition": [ids[2]], "product": [ids[1]]}
+    image = generate(refs=[ids[0]], roles=roles)[0]
+    parts = sent_parts()
+    text = parts[-1]["text"]
+    assert len(parts) == 4  # an image with two jobs is only sent once
+    assert "Style, from image 2:" in text and "Composition, from image 3:" in text and "Product, from image 2:" in text
+    assert text.index("Style, from") < text.index("feather crest") < text.index("must contain no text")
+    assert image["roles"] == roles
+    finish(client.post("/api/images/%d/regenerate" % image["id"]).json())
+    assert sent_parts(1)[-1]["text"] == text
+    finish(client.post("/api/images/%d/iterate" % image["id"], json={"mode": "similar", "count": 1, "model": FLASH, "size": "1K"}).json())
+    assert "has a job" not in sent_parts(2)[-1]["text"]
+    generate()
+    assert "has a job" not in sent_parts(3)[-1]["text"]
+
+
+def test_roles_are_limited():
+    ids = [upload(png(), "%d.png" % n).json()[0]["id"] for n in range(2)]
+    body = {"prompt": "x", "model": FLASH, "aspect": "1:1", "size": "1K", "count": 1}
+    assert client.post("/api/generations", json={**body, "roles": {"composition": ids}}).status_code == 400
+    assert client.post("/api/generations", json={**body, "roles": {"mood": ids}}).status_code == 422
+    assert client.post("/api/generations", json={**body, "roles": {"style": ["missing"]}}).status_code == 400
+
+
+def test_a_saved_style_leaves_room_for_the_picked_one():
+    board = [upload(png(), "b%d.png" % n).json()[0]["id"] for n in range(5)]
+    style = client.post("/api/styles", json={"name": "Board", "guide": "ink", "refs": board}).json()["id"]
+    picked = upload(png(), "p.png").json()[0]["id"]
+    generate(model="gemini-3-pro-image", size="1K", style_id=style, roles={"style": [picked]})
+    assert len(sent_parts()) == 1 + 1 + 2  # Pro takes three style references in all
+    assert "images 2 to 3 as style references" in sent_parts()[-1]["text"]

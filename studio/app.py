@@ -8,7 +8,7 @@ import logging
 import random
 import re
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -63,6 +63,7 @@ class GenerateIn(BaseModel):
     project_id: Optional[int] = None
     tee: Optional[Literal["dark", "light"]] = None
     style_id: Optional[int] = None
+    roles: Dict[Literal["style", "composition", "product"], List[str]] = Field(default_factory=dict)
 
 
 class ShootIn(BaseModel):
@@ -119,7 +120,7 @@ class KeyIn(BaseModel):
 IMPORTED = "import"  # stored as the model of images brought in from elsewhere
 IMAGE_SQL = (
     "SELECT i.*, g.prompt, g.model, g.aspect, g.size, g.refs, g.tee, "
-    "g.style_id, g.mode, g.parent_id, g.root_id, g.scene, g.light FROM images i "
+    "g.style_id, g.mode, g.parent_id, g.root_id, g.scene, g.light, g.roles FROM images i "
     "JOIN generations g ON g.id = i.generation_id "
 )
 
@@ -145,6 +146,7 @@ def images_out(conn, rows) -> list:
             "aspect": row["aspect"], "size": row["size"], "tee": row["tee"],
             "style_id": row["style_id"], "mode": row["mode"], "imported": row["model"] == IMPORTED,
             "scene": row["scene"], "light": row["light"], "graded": bool(row["ungraded"]),
+            "roles": json.loads(row["roles"] or "{}"),
             "refs": [known[r] for r in json.loads(row["refs"]) if r in known],
             "url": "/files/images/" + row["file"] if done else None,
             "thumb": "/files/thumbs/%d.webp" % row["id"] if done else None,
@@ -266,14 +268,15 @@ def run_job(image_id: int) -> None:
             refs = get_refs(conn, ref_ids)
             style = get_style(conn, row["style_id"])
             looks = [i for i in json.loads(style["refs"]) if i not in ref_ids] if style else []
-            room = min(config.MODELS_BY_ID[row["model"]]["style_refs"], config.MAX_REFERENCES - len(refs))
+            roles = {role: [ref_ids.index(i) + 1 for i in ids] for role, ids in json.loads(row["roles"] or "{}").items()}
+            room = min(config.MODELS_BY_ID[row["model"]]["style_refs"] - len(roles.get("style", [])), config.MAX_REFERENCES - len(refs))
             # A different handful from the board each time, so variations don't all lean on the same few.
             looks = get_refs(conn, random.sample(looks, min(len(looks), room)))
         if row["scene"]:
             prompt = lifestyle.compose(row["prompt"], row["scene"], row["light"], row["mode"], len(refs))
         else:
             prompt = gemini.compose(
-                row["prompt"], row["tee"], row["mode"], style["guide"] if style else "", len(refs), len(looks))
+                row["prompt"], row["tee"], row["mode"], style["guide"] if style else "", len(refs), len(looks), roles)
         key, _ = config.find_key()
         if not key:
             raise gemini.StudioError("key", "No API key found. Add one in Settings.")
@@ -337,9 +340,16 @@ def create_generation(body: GenerateIn):
     if not prompt:
         raise HTTPException(400, "Write a prompt first.")
     check_options(body.model, body.aspect, body.size)
+    roles = {role: list(dict.fromkeys(ids)) for role, ids in body.roles.items() if ids}
+    for role, ids in roles.items():
+        if len(ids) > config.ROLES[role]:
+            raise HTTPException(400, "Pick up to %d for %s." % (config.ROLES[role], role))
+    refs = list(dict.fromkeys(body.refs + [i for ids in roles.values() for i in ids]))
+    if len(refs) > config.MAX_REFERENCES:
+        raise HTTPException(400, "You can use up to %d reference images in total." % config.MAX_REFERENCES)
     return start(
-        list(dict.fromkeys(body.refs)), body.project_id, body.count, prompt=prompt, model=body.model,
-        aspect=body.aspect, size=body.size, tee=body.tee, style_id=body.style_id)
+        refs, body.project_id, body.count, prompt=prompt, model=body.model, aspect=body.aspect, size=body.size,
+        tee=body.tee, style_id=body.style_id, roles=json.dumps(roles) if roles else None)
 
 
 @app.post("/api/shoots")
@@ -363,7 +373,7 @@ def regenerate(image_id: int):
         row = get_image(conn, image_id)
     if row["model"] == IMPORTED:
         raise HTTPException(400, "Imported images can't be regenerated. Use “More like this”.")
-    same = ("prompt", "model", "aspect", "size", "tee", "style_id", "mode", "parent_id", "root_id", "scene", "light")
+    same = ("prompt", "model", "aspect", "size", "tee", "style_id", "mode", "parent_id", "root_id", "scene", "light", "roles")
     return start(json.loads(row["refs"]), row["project_id"], 1, **{name: row[name] for name in same})
 
 
@@ -649,7 +659,7 @@ def state():
     return {
         "app": "remige-studio", "models": config.MODELS, "defaults": config.get_defaults(), "projects": projects,
         "styles": styles, "saved": saved, "key_source": source, "library": str(config.IMAGES), "max_refs": config.MAX_REFERENCES,
-        "max_style_images": config.MAX_STYLE_IMAGES, "max_product_photos": lifestyle.MAX_PRODUCT_PHOTOS,
+        "max_style_images": config.MAX_STYLE_IMAGES, "max_product_photos": lifestyle.MAX_PRODUCT_PHOTOS, "max_roles": config.ROLES,
         "scenes": [{"id": s[0], "name": s[1], "group": s[2]} for s in lifestyle.SCENES],
         "lights": [{"id": x[0], "name": x[1]} for x in lifestyle.LIGHTS],
     }

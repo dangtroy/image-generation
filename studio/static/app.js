@@ -51,6 +51,7 @@ let view = { name: "recent" };        // recent | lifestyle | saved | project
 let images = [];
 let hasMore = false;
 let refs = [];
+let roles = {};                       // references with a job: { style: [], composition: [], product: [] }
 let uploading = 0;
 let opts = null;                      // model, aspect, size, count
 let mode = "art";                     // which composer is showing: art, or photo for lifestyle
@@ -81,14 +82,14 @@ const guard = (fn) => async (...args) => { try { return await fn(...args); } cat
 
 /* ---------- draft (survives a refresh) ---------- */
 function saveDraft() {
-  decks[mode] = { prompt: $("prompt").value, refs, opts };
+  decks[mode] = { prompt: $("prompt").value, refs, opts, roles };
   try { localStorage.setItem("draft", JSON.stringify(decks)); } catch { /* private mode */ }
 }
 function loadDraft() {
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem("draft")) || {}; } catch { /* unreadable draft */ }
   const art = saved.art || (saved.opts ? saved : {}), photo = saved.photo || {};   // earlier versions kept one draft
-  const fill = (deck, base) => ({ prompt: deck.prompt || "", refs: deck.refs || [], opts: { ...base, ...(model(deck.opts?.model) ? deck.opts : {}) } });
+  const fill = (deck, base) => ({ prompt: deck.prompt || "", refs: deck.refs || [], roles: { style: [], composition: [], product: [], ...deck.roles }, opts: { ...base, ...(model(deck.opts?.model) ? deck.opts : {}) } });
   const shoot = fill(photo, { model: app.models[0].id, aspect: "4:5", size: "1K", count: 1, light: app.lights[0].id, scenes: [app.scenes[0].id] });
   shoot.opts.scenes = shoot.opts.scenes.filter((id) => app.scenes.some((s) => s.id === id));
   if (!app.lights.some((l) => l.id === shoot.opts.light)) shoot.opts.light = app.lights[0].id;
@@ -96,7 +97,7 @@ function loadDraft() {
 }
 function useDeck(name) {
   mode = name;
-  $("prompt").value = decks[name].prompt; ({ refs, opts } = decks[name]);
+  $("prompt").value = decks[name].prompt; ({ refs, opts, roles } = decks[name]);
   $("composer").classList.toggle("photo", mode === "photo");
   $("composer").setAttribute("aria-label", mode === "photo" ? "Create lifestyle photos" : "Create artwork");
   for (const el of document.querySelectorAll("[data-for]")) el.hidden = el.dataset.for !== mode;
@@ -216,7 +217,44 @@ function drawRefs() {
       h("button", { type: "button", "aria-label": "Remove " + r.name, onclick: () => { refs = refs.filter((x) => x !== r); drawRefs(); } }, icon("close")))),
     ...Array.from({ length: uploading }, () => h("div", { class: "ref loading" })));
   $("add-refs").replaceChildren(icon("image"), mode === "photo" ? (refs.length ? `Product photos ${refs.length}/${maxRefs()}` : "Add product photos") : refs.length ? `References ${refs.length}/${maxRefs()}` : "Add references");
-  drawGenerate(); saveDraft();
+  drawRoles(); drawGenerate(); saveDraft();
+}
+const ROLES = { style: ["Style", "Linework, colors, texture"], composition: ["Composition", "Layout, scale, empty space"], product: ["Product", "What the design shows"] };
+function drawRoles() {
+  $("roles").replaceChildren(...Object.entries(ROLES).map(([role, [name, hint]]) => h("div", { class: "role" },
+    h("button", { type: "button", class: "pick", "aria-label": `Choose a design for ${name.toLowerCase()}`, onclick: () => pickDialog(role) },
+      h("span", {}, name, h("small", {}, hint)), icon("plus")),
+    roles[role].map((r) => h("div", { class: "ref" }, h("img", { src: r.url, alt: r.name, title: r.name }),
+      h("button", { type: "button", "aria-label": `Remove from ${name.toLowerCase()}`, onclick: () => { roles[role] = roles[role].filter((x) => x !== r); drawRefs(); } }, icon("close")))))));
+}
+function giveRole(role, list) {
+  const into = mode === "art" ? roles : decks.art.roles, most = app.max_roles[role];
+  // Past the limit the oldest pick makes way, so choosing again simply swaps it.
+  into[role] = [...into[role].filter((r) => !list.some((x) => x.id === r.id)), ...list].slice(-most);
+  drawRefs();
+}
+function pickDialog(role) {
+  const name = ROLES[role][0], grid = h("div", { class: "picker" }), older = h("button", { type: "button", class: "btn quiet", hidden: true }, "Show older");
+  const use = guard(async (img) => { giveRole(role, [await api(`/images/${img.id}/reference`, { method: "POST" })]); $("sheet").close(); });
+  let shown = 0;
+  const load = guard(async (before) => {
+    const turn = ++shown, [where, id] = from.value.split(":");
+    const data = await api(`/images?view=${where}` + (id ? `&project=${id}` : "") + (before ? `&before=${before}` : ""));
+    if (turn !== shown) return;
+    const tiles = data.images.filter((i) => i.status === "done").map((i) => h("button", { type: "button", title: i.prompt, "aria-label": "Use " + (i.prompt || "this design").slice(0, 100), onclick: () => use(i) }, h("img", { src: i.thumb, alt: "", loading: "lazy" })));
+    if (before) grid.append(...tiles); else grid.replaceChildren(...(tiles.length ? tiles : [h("p", {}, "Nothing here yet. Upload an image instead.")]));
+    older.hidden = !data.more; older.onclick = () => load(data.images.at(-1).id);
+  });
+  const from = h("select", { id: "pick-from", "aria-label": "Show designs from", onchange: () => load() }, h("option", { value: "recent" }, "All designs"), h("option", { value: "saved" }, "Saved artwork"),
+    ...app.projects.map((p) => h("option", { value: "project:" + p.id }, p.name)));
+  if (view.name === "project") from.value = "project:" + view.id;
+  $("role-file").onchange = guard(async (e) => {
+    const form = new FormData(); [...e.target.files].slice(0, app.max_roles[role]).forEach((f) => form.append("files", f)); e.target.value = "";
+    giveRole(role, await api("/refs", { method: "POST", form })); $("sheet").close();
+  });
+  sheet(`Choose the ${name.toLowerCase()}`, h("div", { class: "pick-bar" }, from, h("button", { type: "button", class: "btn", onclick: () => $("role-file").click() }, icon("up"), "Upload")), grid, older);
+  $("sheet").classList.add("wide");
+  load();
 }
 function attach(list, deck = mode) {
   const into = deck === mode ? refs : decks[deck].refs;   // an upload can finish after switching areas
@@ -241,10 +279,10 @@ const upload = guard(async (files) => {
   attach(results.flat(), deck);
 });
 function clearPrompt() {
-  const before = { text: $("prompt").value, refs };
-  if (!before.text && !refs.length) return;
-  $("prompt").value = ""; refs = []; drawRefs(); $("prompt").focus();
-  toast("Prompt cleared.", { label: "Undo", run: () => { $("prompt").value = before.text; refs = before.refs; drawRefs(); } });
+  const before = { text: $("prompt").value, refs, roles };
+  if (!before.text && !refs.length && !Object.values(roles).flat().length) return;
+  $("prompt").value = ""; refs = []; roles = { style: [], composition: [], product: [] }; drawRefs(); $("prompt").focus();
+  toast("Prompt cleared.", { label: "Undo", run: () => { $("prompt").value = before.text; refs = before.refs; roles = before.roles; drawRefs(); } });
 }
 function addStarted(list) {
   list.forEach((i) => startedAt.set(i.id, Date.now()));
@@ -259,7 +297,7 @@ const generate = guard(async () => {
   try {
     const text = $("prompt").value, shared = { ...opts, refs: refs.map((r) => r.id), project_id: target };
     const list = mode === "photo" ? await api("/shoots", { method: "POST", body: { direction: text, ...shared } })
-      : await api("/generations", { method: "POST", body: { prompt: text, ...shared } });
+      : await api("/generations", { method: "POST", body: { prompt: text, ...shared, roles: Object.fromEntries(Object.entries(roles).map(([k, v]) => [k, v.map((r) => r.id)])) } });
     if (mode === "art") api("/settings/defaults", { method: "PUT", body: opts }).catch(() => {});
     if (!addStarted(list)) await go(target ? { name: "project", id: target } : { name: "recent" });
     if (matchMedia("(max-width: 760px)").matches) $("gallery").scrollIntoView({ behavior: "smooth" });
@@ -385,6 +423,14 @@ const useAsReference = guard(async (img) => {
   $("prompt").focus();
   toast(mode === "photo" ? "Added to the product photos." : "Added as a reference. Describe what to change.");
 });
+const useFor = guard(async (img, role) => {
+  const ref = await api(`/images/${img.id}/reference`, { method: "POST" });
+  $("viewer").close();
+  if (mode === "photo") await go({ name: "recent" });
+  giveRole(role, [ref]);
+  $("prompt").focus();
+  toast(`Using it for ${role}. Describe the new design.`);
+});
 const shootIt = guard(async (img) => {
   const ref = await api(`/images/${img.id}/reference`, { method: "POST" });
   $("viewer").close();
@@ -434,12 +480,15 @@ const reusePrompt = guard(async (img) => {
     $("viewer").close();
     await go({ name: "lifestyle" });
     // A follow-up's first reference is the photo it came from, not the product.
-    decks.photo = { prompt: img.mode === "change" ? "" : img.prompt, refs: img.refs.slice(img.mode ? 1 : 0), opts: { ...opts, model: img.model, aspect: img.aspect, size: img.size, light: img.light, scenes: [img.scene] } };
+    decks.photo = { prompt: img.mode === "change" ? "" : img.prompt, refs: img.refs.slice(img.mode ? 1 : 0), roles, opts: { ...opts, model: img.model, aspect: img.aspect, size: img.size, light: img.light, scenes: [img.scene] } };
     useDeck("photo");
     return;
   }
   if (mode === "photo") await go({ name: "recent" });
-  $("prompt").value = img.prompt; refs = [...img.refs];
+  $("prompt").value = img.prompt;
+  const busy = Object.values(img.roles).flat();
+  refs = img.refs.filter((r) => !busy.includes(r.id));
+  roles = Object.fromEntries(Object.keys(ROLES).map((k) => [k, img.refs.filter((r) => img.roles[k]?.includes(r.id))]));
   if (img.imported) refs = [];
   else opts = { model: img.model, aspect: img.aspect, size: img.size, tee: img.tee, count: opts.count, style_id: img.style_id };
   $("viewer").close(); drawSidebar(); drawOptions(); drawRefs(); $("prompt").focus();
@@ -518,13 +567,15 @@ function drawViewer() {
     h("div", { class: "iterate" }, h("label", { class: "sr", for: "change" }, "What should change?"), wanted, howMany,
       h("div", { class: "pair" }, apply, h("button", { type: "button", class: "btn", onclick: () => iterate(img, "similar") }, "More like this")),
       h("p", { class: "hint" }, `${versions} version${versions > 1 ? "s" : ""} with ${modelName(opts.model)} at ${opts.size === "512" ? "512px" : opts.size}, about $${price}`)),
-    img.refs.length ? h("div", { class: "refs" }, img.refs.map((r) => h("img", { src: r.url, alt: "Reference: " + r.name, title: r.name }))) : "",
+    img.refs.length ? h("div", { class: "refs" }, img.refs.map((r) => h("img", { src: r.url, alt: "Reference: " + r.name, title: Object.keys(ROLES).filter((k) => img.roles[k]?.includes(r.id)).map((k) => ROLES[k][0]).join(" and ") || r.name }))) : "",
     h("dl", {}, facts.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
+    !img.scene ? h("div", {}, h("p", { class: "lead" }, "Start a new design with its"), h("div", { class: "trio" },
+      Object.entries(ROLES).map(([role, [name]]) => h("button", { type: "button", class: "btn", onclick: () => useFor(img, role) }, name)))) : "",
     h("div", { class: "actions" },
-      button("image", "Use as reference", () => useAsReference(img)), img.scene ? button("download", "Ungraded copy", () => download(img, "?ungraded=true")) : button("shirt", "Print file", () => printDialog(img)),
+      img.scene && button("image", "Use as reference", () => useAsReference(img)), img.scene ? button("download", "Ungraded copy", () => download(img, "?ungraded=true")) : button("shirt", "Print file", () => printDialog(img)),
       button("download", "Download", () => download(img)), button("bookmark", img.saved ? "Unsave" : "Save", () => toggleSaved(img)),
       !img.imported && button("redo", "Regenerate", () => regenerate(img)), !img.imported && button("edit", img.scene ? "Reuse setup" : "Reuse prompt", () => reusePrompt(img)),
-      !img.scene && button("camera", "Shoot in Lifestyle", () => shootIt(img), "wide"),
+      !img.scene && button("camera", "Lifestyle shot", () => shootIt(img)),
       button("trash", "Delete image", () => remove(img), "quiet danger wide")),
     h("div", { class: "filing" }, h("div", { class: "field" }, h("label", { for: "to-style" }, "Add to style"), board),
       h("div", { class: "field" }, h("label", { for: "move" }, "Project"), project)));

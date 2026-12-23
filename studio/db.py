@@ -32,10 +32,10 @@ CREATE INDEX IF NOT EXISTS images_project ON images(project_id);
 
 # Added after the first release, so existing libraries are upgraded on launch.
 # parent_id/root_id are image ids: what a version was made from, and the first image in its line.
-# scene and light are only set on lifestyle photos.
+# scene and light are only set on lifestyle photos. roles says what each reference is for: {"style": [ref ids]}.
 ADDED_COLUMNS = {
     "tee": "TEXT", "style_id": "INTEGER", "mode": "TEXT", "parent_id": "INTEGER", "root_id": "INTEGER",
-    "scene": "TEXT", "light": "TEXT",
+    "scene": "TEXT", "light": "TEXT", "roles": "TEXT",
 }
 
 
